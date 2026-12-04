@@ -62,8 +62,22 @@ var schSecretsFile = (() => {
     if (plugin.__schSecretsInstalled) return;
     plugin.__schSecretsInstalled = true;
     const origLoad = plugin.loadData.bind(plugin), origSave = plugin.saveData.bind(plugin);
+    let cachedRaw = null, inflightLoad = null;
     plugin.loadData = async () => {
-      const raw = (await origLoad()) || {};
+      if (!cachedRaw) {
+        if (!inflightLoad) {
+          inflightLoad = origLoad().then((res) => {
+            cachedRaw = res || {};
+            inflightLoad = null;
+            return cachedRaw;
+          }).catch((err) => {
+            inflightLoad = null;
+            throw err;
+          });
+        }
+        await inflightLoad;
+      }
+      const raw = cachedRaw || {};
       const configured = plugin.__schSecretsPendingPath ?? plugin.settings?.secretsFilePath ?? raw.secretsFilePath;
       if (configured !== undefined) selectedPath = normalizePath(configured);
       let file = read();
@@ -85,6 +99,7 @@ var schSecretsFile = (() => {
       return overlay(raw, file);
     };
     plugin.saveData = async (data) => {
+      cachedRaw = data || {};
       if (data && Object.prototype.hasOwnProperty.call(data, "secretsFilePath")) selectedPath = normalizePath(data.secretsFilePath);
       const next = fromData(data), current = read();
       if (!current || !same(current, next)) write({ ...(current || {}), ...next, "_说明": NOTE });

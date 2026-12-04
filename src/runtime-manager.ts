@@ -545,6 +545,7 @@ export {
   schRuntimeExplain,
   schOpenRuntimeDiagnosis,
   schEnsureRuntimeInstalled,
+  schRuntimeLaunchSpec,
   schResolveRuntimeLaunchSpec,
   schSpawnLocalRuntime,
   schStartAndWaitLocalRuntime,

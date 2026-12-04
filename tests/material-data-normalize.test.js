@@ -125,6 +125,19 @@ describe("Material Library structural data normalization", () => {
       assert.deepEq(inspection.workbook.sheets.map((sheet) => sheet.name), ["notes", "kinetics"]);
       assert.deepEq(inspection.writes, []);
 
+      const direct = run(workspace, { mode: "inspect", plot_table: true, data_path: "Materials/results.xlsx" });
+      assert.eq(direct.status, 0, direct.stderr);
+      assert.eq(JSON.parse(direct.stdout).selection.sheet, "notes");
+      const switched = run(workspace, { mode: "inspect", plot_table: true, data_path: "Materials/results.xlsx", sheet_index: 2 });
+      assert.eq(switched.status, 0, switched.stderr);
+      const read = JSON.parse(switched.stdout);
+      assert.eq(read.selection.header_row, 2);
+      assert.eq(read.selection.formula_mode, "cached");
+      assert.deepEq(read.table.rows, [["1", "2", "3"]]);
+      assert.deepEq(read.writes, []);
+      assert.deepEq(fs.readdirSync(materials), ["results.xlsx"]);
+      assert.deepEq(fs.readFileSync(source), raw);
+
       const ambiguous = run(workspace, { data_path: "Materials/results.xlsx", header_row: 2 });
       assert.ok(ambiguous.status !== 0, "multi-sheet workbooks must not silently select a sheet");
       assert.match(ambiguous.stderr, /sheet is required/);
@@ -140,6 +153,20 @@ describe("Material Library structural data normalization", () => {
       const csvPath = path.join(workspace, ...manifest.ready_for.data_path.split("/"));
       assert.match(fs.readFileSync(csvPath, "utf8"), /time,signal,calculated\n1,2,3/);
       assert.deepEq(fs.readFileSync(source), raw);
+
+      const protectedTxt = path.join(materials, "results_kinetics.txt");
+      fs.writeFileSync(protectedTxt, "Existing instrument export\n", "utf8");
+      const splitRequest = { mode: "export_sheets_txt", data_path: "Materials/results.xlsx" };
+      const split = run(workspace, splitRequest);
+      assert.eq(split.status, 0, split.stderr);
+      const splitManifest = JSON.parse(split.stdout);
+      const sheetTxt = splitManifest.exports.find((sheet) => sheet.sheet === "kinetics");
+      assert.ok(sheetTxt.path !== "Materials/results_kinetics.txt");
+      assert.eq(fs.readFileSync(protectedTxt, "utf8"), "Existing instrument export\n");
+      assert.match(fs.readFileSync(path.join(workspace, sheetTxt.path), "utf8"), /time\tsignal\tcalculated\n1\t2\t3/);
+      const repeat = run(workspace, splitRequest);
+      assert.eq(repeat.status, 0, repeat.stderr);
+      assert.deepEq(JSON.parse(repeat.stdout).writes, []);
     } finally {
       fs.rmSync(workspace, { recursive: true, force: true });
     }
@@ -154,7 +181,7 @@ describe("Material Library structural data normalization", () => {
     assert.match(bundle, /function schMaterialNeedsNormalization\(item\)/);
     assert.match(bundle, /"sch-data-normalize"/);
     assert.match(bundle, /async function schOpenMaterialNormalization\(/);
-    assert.match(bundle, /选择工作表并规范化/);
+    assert.match(bundle, /导出为规范化 CSV/);
     assert.match(bundle, /打开 CSV 绘图/);
     assert.match(bundle, /schMaterialRegisterNormalizedDataset/);
     assert.match(bundle, /showImportDialog\(\)/);

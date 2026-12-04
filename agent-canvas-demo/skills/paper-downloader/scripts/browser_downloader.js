@@ -524,11 +524,21 @@ function ensureDir(dir) {
   return dir;
 }
 
+const GENERIC_PDF_NAMES = new Set(['pdf', 'download', 'fulltext', 'article', 'paper', 'view', 'index', 'main', 'content', 'file']);
+
 function safeName(source, idx) {
   let raw = '';
   try {
     const parsed = new URL(source);
-    raw = path.basename(decodeURIComponent(parsed.pathname)) || parsed.hostname || `paper-${idx}`;
+    const parts = parsed.pathname.split('/').filter(Boolean).map((p) => decodeURIComponent(p));
+    let base = parts[parts.length - 1] || '';
+    const stem = base.replace(/\.pdf$/i, '').toLowerCase();
+    if (!base || GENERIC_PDF_NAMES.has(stem)) {
+      const meaningful = parts.filter((p) => !GENERIC_PDF_NAMES.has(p.replace(/\.pdf$/i, '').toLowerCase()));
+      raw = meaningful.slice(-2).join('_') || parsed.hostname || `paper-${idx}`;
+    } else {
+      raw = base;
+    }
   } catch {
     raw = `paper-${idx}`;
   }
@@ -1307,15 +1317,69 @@ async function main() {
     const urls = batchUrls || urlsFrom(input);
     const outcomes = new Array(urls.length);
     let cursor = 0;
-    // A persistent authenticated context can safely own a small number of
-    // pages.  Two workers materially improve throughput without creating the
-    // login/captcha storm caused by one browser process per paper.  The limit
-    // remains configurable and deliberately capped.
+    const batchStartedAt = Date.now();
+    const maxDurationMs = Math.max(60 * 1000, Number(input.max_duration_ms) || 1400 * 1000);
+    const existingPdfFiles = (() => {
+      try { return fs.readdirSync(dirs.out).filter((f) => /\.pdf$/i.test(f)); }
+      catch { return []; }
+    })();
+    const isValidPdfFile = (filePath) => {
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile() || stat.size < 1024) return false;
+        const fd = fs.openSync(filePath, 'r');
+        try {
+          const buf = Buffer.alloc(4);
+          fs.readSync(fd, buf, 0, 4, 0);
+          return buf.equals(Buffer.from('%PDF'));
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch { return false; }
+    };
+    const findExistingPdf = (rawUrl, idx) => {
+      const candidateNames = [safeName(rawUrl, idx)];
+      try {
+        const u = new URL(rawUrl);
+        const base = path.basename(decodeURIComponent(u.pathname)).replace(/[^A-Za-z0-9._-]+/g, '_');
+        const baseStem = base.replace(/\.pdf$/i, '').toLowerCase();
+        if (base && !GENERIC_PDF_NAMES.has(baseStem)) {
+          candidateNames.push(base.endsWith('.pdf') ? base : `${base}.pdf`);
+        }
+      } catch {}
+      const stem = String(rawUrl || '').replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/[^A-Za-z0-9._-]+/g, '_');
+      for (const name of candidateNames) {
+        if (GENERIC_PDF_NAMES.has(name.replace(/\.pdf$/i, '').toLowerCase())) continue;
+        const full = path.join(dirs.out, name);
+        if (fs.existsSync(full) && isValidPdfFile(full)) return full;
+      }
+      if (stem.length >= 6) {
+        const hit = existingPdfFiles.find((f) => f.toLowerCase().includes(stem.toLowerCase().slice(0, 40)));
+        if (hit) {
+          const full = path.join(dirs.out, hit);
+          if (isValidPdfFile(full)) return full;
+        }
+      }
+      return null;
+    };
     const browserWorkers = Math.max(1, Math.min(3, Number(input.browser_workers) || 2));
     const worker = async () => {
       for (;;) {
         const i = cursor++;
         if (i >= urls.length) return;
+        const existing = findExistingPdf(urls[i], i + 1);
+        if (existing) {
+          const outcome = { url: urls[i], status: 'downloaded', reused_existing: true, path: relative(root, existing) };
+          outcomes[i] = outcome;
+          batchProgress?.update(outcome, urls[i]);
+          continue;
+        }
+        if (Date.now() - batchStartedAt > maxDurationMs) {
+          const outcome = { url: urls[i], status: 'deferred_by_budget', error: 'batch time budget reached; resume to continue' };
+          outcomes[i] = outcome;
+          batchProgress?.update(outcome, urls[i]);
+          continue;
+        }
         const outcome = await downloadOne(root, dirs, context, urls[i], i + 1);
         outcomes[i] = outcome;
         batchProgress?.update(outcome, urls[i]);

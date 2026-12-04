@@ -151,6 +151,7 @@ function applyPlotToolPatches(page) {
   ];
   let patched = page;
   for (const [anchor, replacement, label] of replacements) {
+    if (countOf(patched, replacement) >= 1 && countOf(patched, anchor) === 0) continue;
     if (countOf(patched, anchor) !== 1) throw new Error(`原生${label}锚点不是恰好一处，拒绝构建`);
     patched = patched.replace(anchor, () => replacement);
   }
@@ -225,6 +226,7 @@ function applyChatRuntimePatches(page, recoveryOnly = false) {
   ];
   let patched = page;
   for (const [anchor, replacement, label] of (recoveryOnly ? replacements.slice(0, 7) : replacements)) {
+    if (countOf(patched, replacement) >= 1 && countOf(patched, anchor) === 0) continue;
     if (countOf(patched, anchor) !== 1) throw new Error(`原生${label}锚点不是恰好一处，拒绝构建`);
     patched = patched.replace(anchor, () => replacement);
   }
@@ -233,14 +235,24 @@ function applyChatRuntimePatches(page, recoveryOnly = false) {
 
 function buildJsBlock({ source, bundle }, glue, plot = {}) {
   let page = bundle.replace(/^﻿/, "").replace(/^"use strict";\s*/, "").trimEnd();
-  if (!/^var ScholariumNativeWeaver = \(\(\) => \{/.test(page)) throw new Error("vendor bundle 不是预期的 ScholariumNativeWeaver IIFE");
-  // The upstream native page is pinned independently. Add the host's literature
-  // contract at its single prompt anchor without altering the vendored bytes.
+  const hasEmbeddedPlotContract = page.includes("schNativeWeaverPlotTools");
+  const iifeIdx = page.indexOf("var ScholariumNativeWeaver = (() => {");
+  if (iifeIdx < 0) throw new Error("vendor bundle 不是预期的 ScholariumNativeWeaver IIFE");
+  const alreadyPatched = iifeIdx > 0 && hasEmbeddedPlotContract;
+  if (alreadyPatched) {
+    // Extracted backported bundle already contains contract + tools + prompt + patches
+    page = page.slice(iifeIdx);
+  }
   const anchor = "12. 研究员要求把具体安排”写入工作台”";
   if (countOf(page, anchor) !== 1) throw new Error("织研者文献总结提示词锚点变化，拒绝构建");
   const matrixInstruction = "11a. 研究员要求保存或更新文献总结时，在同一个总结 Markdown 文件的 YAML frontmatter 中填写 type: literature-summary、title、doi、fulltext_path 和 matrix_fields。matrix_fields 必须包含“领域基础知识”“研究背景”“作者的问题意识”“研究意义”“研究结论”“对领域的贡献”“未来研究方向提及”“未来研究方向思考”八个键，值为基于文献的简明字符串；缺乏依据时写“原文未说明”，个人推测须明确标注。各列分别填写概念原理、已有研究及缺口、论文具体问题、研究价值、实际结论与证据、对领域的具体贡献、作者提出的未来工作、标注为推测的个人延伸；禁止把同一段复制到多列，缺少依据时如实说明。总结正文须是详细的科研精读笔记，包含总体深度解读、研究目标、方法、实验和关键结果、研究意义、局限与批判性分析以及学习启发与未来方向；七个矩阵字段只是 metadata，不能替代总结正文。不得把这些 metadata 另存为独立文档；若通过 literature.matrix_write_summary 提交，则使用该工具生成的同一总结笔记。不得伪造原文未核实的信息。\n";
   const researchWorkflow = "11b. 用户要求广泛检索或建立综述文献池时：拆解主题、同义词和缩写，提供平衡、高召回和高精确三种适配目标数据库的检索式；数据库不可访问时说明需要用户导入结果，不得声称已查询。保留标题、作者、年份、DOI、摘要及来源，标记缺失，按相关性和阅读优先级筛选，并记录纳入排除理由。\n11c. 用户要求基于给定文献池撰写综述时：先检查选题和 Excel/文献记录的字段覆盖、缺失与可追溯性；若 literature-review-workflow 的只读检查工具可用，按文件路径调用并分批读取，不可用时明确提示。分阶段进行定位、大纲、证据矩阵、图表计划、引言、逐章正文、挑战展望及一致性检查。仅依据提供的材料，不编造文献；区分摘要和全文证据，优先 P0/P1 文献，主体以代表文献、比较批判、综合归纳约 40/40/20 为指导，引用须可追溯。每阶段提供可审阅成果，并按用户要求迭代。\n";
-  page = applyChatRuntimePatches(applyPlotToolPatches(page.replace(anchor, matrixInstruction + researchWorkflow + anchor)));
+  if (!page.includes("11a. 研究员要求保存或更新文献总结时")) {
+    page = page.replace(anchor, matrixInstruction + researchWorkflow + anchor);
+  }
+  if (!alreadyPatched) {
+    page = applyChatRuntimePatches(applyPlotToolPatches(page));
+  }
   const host = glue.replace(/^﻿/, "").trimEnd();
   // Mask CommonJS inside the contract UMD: main.js is itself a CommonJS bundle,
   // so allowing the embedded contract to assign module.exports would replace the

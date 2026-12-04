@@ -66,7 +66,11 @@ def main() -> int:
         blocks.append(("semiconductor", ["semiconductor*", "TiO2", "titania", "CdS", "g-C3N4", "graphitic carbon nitride"], "Inspect material-specific terms after the first record sample.", "material"))
     if any(has_token(lower, token) for token in ["co2", "co₂", "carbon dioxide"]) or "二氧化碳" in question:
         blocks.append(("reaction", ["CO2 reduction", "carbon dioxide reduction", "CO2RR", "photoreduction of CO2"], "Exclude electroreduction only after inspecting noise.", "process"))
-    if any(token in lower for token in ["visible", "可见光", "photocatal", "photoreduction", "photoexcitation", "light-driven", "illumination", "plasmon", "lspr"]) or any(token in question for token in ["光驱动", "光催化", "光激发", "等离激元"]):
+    has_photo = any(token in lower for token in ["visible", "可见光", "photocatal", "photoreduction", "photoexcitation", "light-driven", "illumination", "plasmon", "lspr"]) or any(token in question for token in ["光驱动", "光催化", "光激发", "等离激元"])
+    has_electro = any(token in lower for token in ["electrocatal", "electrochem", "oer", "orr", "co2rr", "photoelectrocatal"]) or any(token in question for token in ["电催化", "电化学", "光电催化"])
+    if has_photo and has_electro:
+        blocks.append(("catalysis/mechanism", ["photocatal*", "visible light", "photoreduction", "photoexcitation", "light-driven", "plasmon*", "LSPR", "illumination", "electrocatal*", "electrochem*", "OER", "ORR", "HER", "CO2RR", "photoelectrocatal*", "PEC"], "Dual-track photocatalysis + electrocatalysis block so neither branch is dropped.", "process"))
+    elif has_photo:
         # Deliberately NOT optional: when the researcher's own question names a
         # light-driven/plasmonic mechanism, that is the criterion distinguishing
         # their topic from electrocatalytic literature sharing the same metal
@@ -75,6 +79,8 @@ def main() -> int:
         # real run search Au+CO2-reduction with no light constraint at all and
         # pull back ~60 off-topic electrocatalysis papers out of 67 results.
         blocks.append(("illumination/process", ["photocatal*", "visible light", "photoreduction", "photoexcitation", "light-driven", "plasmon*", "LSPR", "illumination"], "Required in v0, not optional: this is the defining mechanism, not a shape/material refinement.", "process"))
+    elif has_electro:
+        blocks.append(("electrocatalysis/process", ["electrocatal*", "electrochemical", "OER", "ORR", "HER", "CO2RR", "overpotential"], "Required electrocatalysis block.", "process"))
     if not blocks:
         blocks.append(("topic", [question], "Unparsed topic; researcher must refine terms before database execution.", "topic"))
 

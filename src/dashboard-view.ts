@@ -17,6 +17,7 @@ import { parseChemBlock, CHEM_CODE_BLOCK } from './chem/chem-block';
 import { namespaceSvgIds } from './chem/svg-ids';
 import { ResearchWeaverPanel } from './research-weaver-mount';
 import { ResearchDeductionRoom } from './research-deduction-room';
+import { ReadOnlyEvidencePanel } from './evidence-panel';
 import { schOpenExperimentCreator } from './evidence-ui';
 
 // 本地打包 smiles-drawer（兼容 esbuild 的 ESM→CJS 转换）
@@ -96,8 +97,9 @@ export class DashboardView extends ItemView {
     private rssBoard: RssFeedBoard | null = null;
     private weaverPanel: ResearchWeaverPanel | null = null;
     private deductionRoom: ResearchDeductionRoom | null = null;
+    private evidencePanel: ReadOnlyEvidencePanel | null = null;
     private notebookMode: 'experiments' | 'ideas' = 'experiments';
-    private activePanel: 'lab' | 'deduction' | 'feeds' | 'workspace' | 'materials' | 'tools' | 'weaver' = 'lab';
+    private activePanel: 'lab' | 'deduction' | 'feeds' | 'workspace' | 'materials' | 'tools' | 'weaver' | 'evidence' = 'lab';
     private resizeTimer: number | null = null;
 
     constructor(leaf: WorkspaceLeaf, plugin: ChemELNPlugin) {
@@ -117,24 +119,22 @@ export class DashboardView extends ItemView {
 
     async onOpen() {
         try {
-            // 初始化 PhD 工作台（预加载数据）
+            // 并行初始化所有子模块（共享 plugin.loadData() 内存缓存，且耗时扫描延后至对应面板打开时按需触发）
             this.workspace = new PhDWorkspace(this.app, this.plugin);
-            await this.workspace.load();
-            // 初始化素材库
             this.materialLib = new MaterialLibrary(this.app, this.plugin);
-            await this.materialLib.load();
-            // 初始化科研库
             this.researchToolLib = new ResearchToolLibrary(this.app, this.plugin);
-            await this.researchToolLib.load();
-            // 想法库
             this.ideaLib = new IdeaLibrary(this.app, this.plugin);
-            await this.ideaLib.load();
-            // 文献订阅工作台
             this.rssBoard = new RssFeedBoard(this.app, this.plugin);
-            await this.rssBoard.load();
-            // 织研者（Research Weaver）本地伴生应用——仅挂载，读写逻辑都在其自身进程内
             this.weaverPanel = new ResearchWeaverPanel(this.app, this.plugin);
-            await this.weaverPanel.load();
+            this.evidencePanel = new ReadOnlyEvidencePanel(this.app, this.plugin);
+            await Promise.all([
+                this.workspace.load(),
+                this.materialLib.load(),
+                this.researchToolLib.load(),
+                this.ideaLib.load(),
+                this.rssBoard.load(),
+                this.weaverPanel.load(),
+            ]);
             this.deductionRoom = new ResearchDeductionRoom({
                 app: this.app,
                 plugin: this.plugin,
@@ -193,6 +193,9 @@ export class DashboardView extends ItemView {
             // ── 织研者（Research Weaver，全宽）── 仅挂载本地伴生应用，读写逻辑均在其自身进程内
             const weaverPanel = main.createDiv({ cls: 'scholarium-panel weaver-full-panel' });
             if (this.weaverPanel) this.weaverPanel.render(weaverPanel);
+        } else if (this.activePanel === 'evidence') {
+            const evPanel = main.createDiv({ cls: 'scholarium-panel evidence-full-panel' });
+            if (this.evidencePanel) void this.evidencePanel.render(evPanel);
         } else if (this.activePanel === 'workspace') {
             // ── PhD 工作台（全宽）──
             const wsPanel = main.createDiv({ cls: 'scholarium-panel ws-full-panel' });
@@ -339,7 +342,7 @@ export class DashboardView extends ItemView {
     }
 
     // ───── 顶部品牌栏（重设计 M3）─────
-    private switchTab(panel: 'lab' | 'deduction' | 'feeds' | 'workspace' | 'materials' | 'tools' | 'weaver'): void {
+    private switchTab(panel: 'lab' | 'deduction' | 'feeds' | 'workspace' | 'materials' | 'tools' | 'weaver' | 'evidence'): void {
         if (this.activePanel === panel) return;
         this.activePanel = panel;
         void this.render();
@@ -402,14 +405,14 @@ export class DashboardView extends ItemView {
         const roleLabel = s.workspaceRole !== 'custom'
             ? (WORKSPACE_ROLE_LABELS[s.workspaceRole] ?? t('workspace', lang))
             : (s.workspaceTabLabel || t('workspace', lang));
-        const tabs: Array<{ key: 'lab' | 'deduction' | 'feeds' | 'workspace' | 'materials' | 'tools' | 'weaver'; icon: string; label: string }> = [
+        const tabs: Array<{ key: 'lab' | 'deduction' | 'feeds' | 'workspace' | 'materials' | 'tools' | 'weaver' | 'evidence'; icon: string; label: string }> = [
             { key: 'deduction',  icon: 'brain',     label: lang === 'zh' ? '研究推演室' : 'Research deduction' },
             { key: 'lab',        icon: 'notebook',  label: s.notebookLabel || t('notebook', lang) },
             { key: 'feeds',      icon: 'rss',       label: lang === 'zh' ? '文献订阅' : 'Feeds' },
             { key: 'workspace',  icon: 'workspace', label: roleLabel },
             { key: 'materials',  icon: 'folder',    label: t('materials', lang) },
             { key: 'tools',      icon: 'tool',      label: t('tools', lang) },
-            { key: 'weaver',     icon: 'sparkle',   label: lang === 'zh' ? '织研者' : 'Research Weaver' },
+            { key: 'evidence',   icon: 'search',    label: lang === 'zh' ? '证据查询' : 'Evidence' },
         ];
         for (const tab of tabs) {
             const active = this.activePanel === tab.key;
@@ -648,6 +651,10 @@ export class DashboardView extends ItemView {
             filtered = filtered.filter((exp) => exp.projectId === this.experimentProjectFilter);
         }
         if (this.filterStatus === 'study') filtered = filtered.filter(e => e.noteType === 'research-learning');
+        else if (this.filterStatus === 'completed') filtered = filtered.filter(e => e.noteType === 'experiment' && (e.status === 'completed' || e.status === 'concluded'));
+        else if (this.filterStatus === 'in-progress') filtered = filtered.filter(e => e.noteType === 'experiment' && (e.status === 'in-progress' || e.status === 'executing' || e.status === 'analyzing'));
+        else if (this.filterStatus === 'planned') filtered = filtered.filter(e => e.noteType === 'experiment' && (e.status === 'planned' || e.status === 'designed' || e.status === '待整理'));
+        else if (this.filterStatus === 'failed') filtered = filtered.filter(e => e.noteType === 'experiment' && (e.status === 'failed' || e.status === 'abandoned'));
         else if (this.filterStatus !== 'all') filtered = filtered.filter(e => e.noteType === 'experiment' && e.status === this.filterStatus);
         if (this.filterText.trim()) {
             const q = this.filterText.trim().toLowerCase();
@@ -700,8 +707,8 @@ export class DashboardView extends ItemView {
 
         const stats = panel.createDiv({ cls: 'exp-board-stats' });
         this.renderBoardStat(stats, '全部记录', String(experiments.length));
-        this.renderBoardStat(stats, '已完成', String(experiments.filter(e => e.status === 'completed').length));
-        this.renderBoardStat(stats, '进行中', String(experiments.filter(e => e.status === 'in-progress').length));
+        this.renderBoardStat(stats, '已完成', String(experiments.filter(e => e.status === 'completed' || e.status === 'concluded').length));
+        this.renderBoardStat(stats, '进行中', String(experiments.filter(e => e.status === 'in-progress' || e.status === 'executing' || e.status === 'analyzing').length));
         this.renderBoardStat(stats, '研究学习', String(experiments.filter(e => e.noteType === 'research-learning').length));
 
         const grid = panel.createDiv({ cls: 'exp-card-dashboard' });
@@ -790,14 +797,20 @@ export class DashboardView extends ItemView {
         }
 
         const sections = this.extractNoteSections(noteBody);
-        for (const heading of exp.noteType === 'research-learning'
+        const targetHeadings = exp.noteType === 'research-learning'
             ? ['摘要', '核心概念', '方法理解', '关键结论', '问题与思考', '参考文献']
-            : ['实验目的', '目的', '实验步骤', '步骤', '观察与现象', '下一步计划', '注意事项', '备注', '参考文献']) {
+            : ['实验目的', '目的', '实验步骤', '步骤', '实验方案与过程', '实验设计', '观察与现象', '结果', '结论', '下一步计划', '注意事项', '备注', '参考文献'];
+        const renderedHeadings = new Set<string>();
+        for (const heading of targetHeadings) {
+            if (heading === '结果' && resultsStr) continue;
+            if (heading === '实验方案与过程' && (renderedHeadings.has('实验步骤') || renderedHeadings.has('步骤'))) continue;
             let content = sections.get(heading);
             if (!content) continue;
             // 去掉 scholarium-chem 代码块（已用结构图单独渲染），避免显示原始代码文本
             content = content.replace(new RegExp('```' + CHEM_CODE_BLOCK + '[\\s\\S]*?```', 'g'), '').trim();
+            content = content.replace(/^###\s+结果\s*\n+/m, '').trim();
             if (content.length < 2) continue;
+            renderedHeadings.add(heading);
             const sec = body.createDiv({ cls: 'exp-note-card-section' });
             sec.createEl('h4', { text: heading });
             sec.createDiv({ cls: 'exp-note-card-text', text: content });
@@ -823,9 +836,14 @@ export class DashboardView extends ItemView {
     private statusLabel(status: string): string {
         const labelMap: Record<string, string> = {
             completed: '已完成',
+            concluded: '已总结',
             'in-progress': '进行中',
+            executing: '执行中',
+            analyzing: '分析中',
             planned: '计划中',
+            designed: '已设计',
             failed: '未成功',
+            abandoned: '已终止',
         };
         return labelMap[status] ?? status;
     }
@@ -834,12 +852,18 @@ export class DashboardView extends ItemView {
         const bodyMatch = content.match(/^---[\s\S]*?---\s*([\s\S]*)$/);
         const body = bodyMatch ? (bodyMatch[1] ?? '') : content;
         const map = new Map<string, string>();
-        const re = /^##\s+(.+?)\s*\n([\s\S]*?)(?=^##\s+|\s*$)/gm;
+        const re = /^(#{2,3})\s+(.+?)\s*\r?\n([\s\S]*?)(?=^#{2,3}\s+|\s*$)/gm;
         let match: RegExpExecArray | null;
         while ((match = re.exec(body)) !== null) {
+            const heading = (match[2] ?? '').trim();
+            const value = (match[3] ?? '').trim();
+            if (heading && value && !map.has(heading)) map.set(heading, value);
+        }
+        const h2Re = /^##\s+(.+?)\s*\r?\n([\s\S]*?)(?=^##\s+|\s*$)/gm;
+        while ((match = h2Re.exec(body)) !== null) {
             const heading = (match[1] ?? '').trim();
             const value = (match[2] ?? '').trim();
-            if (heading && value) map.set(heading, value);
+            if (heading && value && !map.has(heading)) map.set(heading, value);
         }
         return map;
     }
@@ -1591,12 +1615,12 @@ export class DashboardView extends ItemView {
         const body = bodyMatch ? (bodyMatch[1] ?? '') : content;
 
         const extract = (heading: string) => {
-            const re = new RegExp(`##\\s*${heading}\\s*\\n([\\s\\S]*?)(?=\\n##|$)`);
+            const re = new RegExp(`#{2,3}\\s*${heading}\\s*\\r?\\n([\\s\\S]*?)(?=\\r?\\n#{2,3}\\s|$)`);
             const m = body.match(re);
             return m ? (m[1] ?? '').trim() : '';
         };
 
-        const steps = extract('实验步骤');
+        const steps = extract('实验步骤') || extract('实验方案与过程');
         const notes = extract('注意事项');
 
         if (steps && !steps.match(/^1\.\s*步骤/) && steps.length > 4) {
@@ -1909,7 +1933,8 @@ tags: [research-learning, study-note]
             try {
                 let fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
                 let rawContent = '';
-                if (!fm) {
+                const isDirectResearchExperiment = /^Research\/Experiments\/[^/]+\.md$/i.test(file.path);
+                if (!fm && isDirectResearchExperiment) {
                     rawContent = await this.app.vault.cachedRead(file);
                     const info = getFrontMatterInfo(rawContent);
                     fm = info.exists ? parseYaml(info.frontmatter) : undefined;
@@ -1917,7 +1942,7 @@ tags: [research-learning, study-note]
                 // Older Weaver drafts may lack frontmatter. Show only direct
                 // children of the dedicated experiment directory as unclassified;
                 // never change the note or override an explicit different type.
-                if (!fm?.type && /^Research\/Experiments\/[^/]+\.md$/i.test(file.path)) {
+                if (!fm?.type && isDirectResearchExperiment) {
                     if (!rawContent) rawContent = await this.app.vault.cachedRead(file);
                     const heading = rawContent.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '').match(/^#\s+(.+)$/m)?.[1]?.trim();
                     fm = { ...fm, type: 'experiment', title: fm?.title || heading || file.basename, status: fm?.status || '待整理' };
@@ -1942,7 +1967,7 @@ tags: [research-learning, study-note]
                         status: (fm.status as string | undefined) ?? 'in-progress',
                         smiles: (fm.smiles as string | undefined) ?? '',
                         reaction_smiles: (fm.reaction_smiles as string | undefined) ?? '',
-                        results: (fm.results as string | undefined) ?? '',
+                        results: ((fm.results ?? fm.result ?? '') as string).replace(/^###\s+结果\s*\r?\n+/m, '').trim(),
                         reagents: Array.isArray(fm.reagents) ? fm.reagents as string[] : [],
                         bookmarked: fm.bookmarked === true,
                         excalidraw: (fm.excalidraw as string | undefined) ?? '',

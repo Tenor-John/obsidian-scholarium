@@ -69,7 +69,10 @@ def main():
     out = root / "Manuscript"; out.mkdir(parents=True, exist_ok=True)
     target = out / "manuscript-draft.md"
     established = synth.get("established_evidence") or []
+    sample_highlights = synth.get("sample_highlights") or []
     unknowns = synth.get("unknowns") or []
+    topic_str = str(synth.get("topic") or "Evidence-bounded Research Manuscript")
+    report_link = str(synth.get("comprehensive_report_path") or "Research/literature-comprehensive-report.md")
     metrics = verdict["metrics"]
     overridden = verdict["status"] == "override"
     banner = ""
@@ -79,6 +82,12 @@ def main():
             f"被人工放行（理由：{verdict['override']['reason']}）。"
             "其中任何论断都不得直接进入投稿、开题或综述。\n\n"
         )
+    samples_block = (
+        "\n".join("- " + x for x in sample_highlights[:10])
+        if sample_highlights
+        else "- TODO: complete sample-level extraction in Pipeline step 6.4."
+    )
+    results_block = "\n".join("- " + x for x in established[:12]) or "- TODO: run nature-reader on local PDFs."
     content = f"""---
 type: manuscript-draft
 created_at: {datetime.now(timezone.utc).isoformat()}
@@ -88,37 +97,42 @@ citable: {'false' if overridden else 'true'}
 evidence_base: {metrics['evidence_cards_direct']} full-text evidence cards from {metrics['fulltext_pdfs']} PDFs / {metrics['candidate_records']} candidates
 ---
 
-# Manuscript Draft
+# {topic_str} — Manuscript Draft
 
 {banner}## Working title
 
-TODO: concise evidence-bounded title.
+{topic_str}
 
 ## Abstract
 
-TODO: Draft after the main claim is supported by direct evidence cards.
+TODO: Draft after the main claim is supported by direct evidence cards (see `{report_link}` for full cross-paper synthesis).
 
 ## Introduction
 
-Current evidence suggests the following leads:
+Current evidence pool ({metrics['candidate_records']} whitelist-screened candidates) covers:
 
-{chr(10).join('- ' + x for x in (synth.get('indirect_leads') or [])[:8]) or '- TODO'}
+{chr(10).join('- ' + x for x in (synth.get('indirect_leads') or [])[:10]) or '- TODO'}
+
+## Verified Samples & Architectures
+
+{samples_block}
 
 ## Results
 
-Evidence-supported points:
+Evidence-supported points (sample-bound & locator-anchored):
 
-{chr(10).join('- ' + x for x in established[:8]) or '- TODO: run nature-reader on local PDFs.'}
+{results_block}
 
 ## Discussion
 
-Known unknowns:
+Known unknowns & open gaps:
 
 {chr(10).join('- ' + x for x in unknowns[:8]) or '- TODO'}
 
 ## Claim-strength audit
 
 - Evidence base: {metrics['evidence_cards_direct']} direct full-text cards, {metrics['download_ratio']:.1%} of the candidate pool read.
+- Detailed cross-paper synthesis & experimental roadmap: `{report_link}`.
 - Do not use mechanism/kinetic/generalized/theory unless direct evidence supports it.
 - Mark unsupported statements as TODO or hypothesis.
 """

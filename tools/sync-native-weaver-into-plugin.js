@@ -3,7 +3,7 @@
  * 把 worktree main.js 里的“原生织研者”区块（以及样式区块）替换进一个已安装插件的
  * main.js / styles.css，其余内容（例如内置运行时包）原样保留。
  *
- *   node tools/sync-native-weaver-into-plugin.js "D:\scholarium-v2-testvault\.obsidian\plugins\obsidian-scholarium"
+ *   node tools/sync-native-weaver-into-plugin.js "<Vault>/.obsidian/plugins/obsidian-scholarium"
  *
  * 同时给实验记录看板打上“显示全部笔记段落”的补丁。
  * 写之前会备份为 main.js.bak / styles.css.bak。
@@ -12,7 +12,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const ROOT = path.resolve(__dirname, "..");
-const target = process.argv[2] || "D:\\scholarium-v2-testvault\\.obsidian\\plugins\\obsidian-scholarium";
+const target = process.argv[2];
+if (!target) {
+  console.error('用法：node tools/sync-native-weaver-into-plugin.js "<Vault>/.obsidian/plugins/obsidian-scholarium"');
+  process.exit(1);
+}
 const REGIONS = {
   "main.js": ["/* SCHOLARIUM_NATIVE_WEAVER_EMBED_BEGIN */", "/* SCHOLARIUM_NATIVE_WEAVER_EMBED_END */"],
 };

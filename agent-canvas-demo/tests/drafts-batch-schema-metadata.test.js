@@ -93,6 +93,20 @@ function seedProject(vault, displayId = 'PRJ-002') {
   return uid;
 }
 
+test('chat idea drafts are committed using the idea library template', async t => {
+  const { port, vault } = await launch(t);
+  const result = await previewAndCommit(port, [{
+    path: 'Research/Ideas/Proposal.md',
+    content: '---\ntype: idea\ntitle: 测试想法\n---\n\n# 原始标题\n\n保留正文。',
+  }]);
+  assert.equal(result.preview.status, 201, result.preview.body);
+  assert.equal(result.commit.status, 200, result.commit.body);
+  const { object, body } = schema.parseObject(fs.readFileSync(path.join(vault, result.batch.items[0].path), 'utf8'));
+  assert.equal(object.type, 'idea');
+  assert.equal(object.status, 'exploring');
+  assert.match(body, /## 整理稿\n\n<!-- scholarium:refined:start -->\n# 原始标题\n\n保留正文。\n<!-- scholarium:refined:end -->/);
+});
+
 const VALID_DECISION_FRONTMATTER = [
   'type: decision',
   'uid: 01919c7a-1234-7abc-89ab-1234567890ab',

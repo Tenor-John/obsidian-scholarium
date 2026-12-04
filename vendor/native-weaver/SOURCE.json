@@ -6,12 +6,13 @@
   "globalName": "ScholariumNativeWeaver",
   "files": {
     "scholarium-weaver-native.js": {
-      "bytes": 1301118,
-      "sha256": "76e1eed89d84ab6d41ead34757021cef17229288f704560e2e61fc59d6f7c4bd"
+      "bytes": 1523285,
+      "sha256": "4a9068998bb6fb9decdd9c148db08326d346cb9b191738ec54437f25d964b1fa"
     },
     "scholarium-weaver-native.css": {
-      "bytes": 95937,
-      "sha256": "9000d652316196be91d8b9893c4d7f26a806c530a0378d645652e7fdb75123db"
+      "bytes": 102597,
+      "sha256": "f832ce8419c350cba9a4c1dbe7a5722ff28a290fbdb6689ac56fee91084e447e"
     }
-  }
+  },
+  "rc1BackportedAt": "2026-12-02T05:43:55.950Z"
 }

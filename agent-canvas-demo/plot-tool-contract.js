@@ -14,11 +14,12 @@
   const PLOT_KINDS = new Set(["line", "scatter", "bar"]);
   const DATA_SUFFIXES = new Set([".csv", ".tsv", ".txt", ".dat"]);
   const STYLE_KEYS = new Set([
-    "theme", "markers", "show_grid", "line_width", "x_range", "y_range",
-    "annotations", "series_colors", "fig_size", "spines", "border_width",
+    "theme", "markers", "show_grid", "show_peaks", "line_width", "x_range", "y_range",
+    "annotations", "bands", "series_colors", "fig_size", "spines", "border_width",
     "title_size", "label_size", "tick_size", "x_label", "y_label", "legend",
-    "marker_size", "line_style", "tick_count",
+    "marker_size", "line_style", "tick_count", "journal_preset",
   ]);
+  const JOURNAL_PRESETS = new Set(["default", "nature_1col", "nature_2col", "acs_1col", "acs_2col"]);
   const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
   function isObject(value) { return Boolean(value) && typeof value === "object" && !Array.isArray(value); }
@@ -109,6 +110,15 @@
       if (typeof value.show_grid !== "boolean") fail("INVALID_PATCH", "show_grid must be boolean");
       style.show_grid = value.show_grid;
     }
+    if (value.show_peaks !== undefined) {
+      if (typeof value.show_peaks !== "boolean") fail("INVALID_PATCH", "show_peaks must be boolean");
+      style.show_peaks = value.show_peaks;
+    }
+    if (value.journal_preset !== undefined) {
+      const preset = String(value.journal_preset).toLowerCase();
+      if (!JOURNAL_PRESETS.has(preset)) fail("INVALID_PATCH", "unsupported journal_preset");
+      style.journal_preset = preset;
+    }
     for (const [key, min, max, integer] of [
       ["line_width", 1, 6, false], ["border_width", 0.5, 4, false],
       ["title_size", 10, 40, false], ["label_size", 8, 24, false],
@@ -154,6 +164,24 @@
       style.annotations = value.annotations.map((entry, index) => normalizeAnnotation(entry, index));
       const ids = style.annotations.map((entry) => entry.id);
       if (new Set(ids).size !== ids.length) fail("INVALID_PATCH", "annotation IDs must be unique");
+    }
+    if (value.bands !== undefined) {
+      if (!Array.isArray(value.bands) || value.bands.length > 6) fail("INVALID_PATCH", "bands must be an array of at most 6 entries");
+      style.bands = value.bands.map((entry, index) => {
+        assertKeys(entry, new Set(["id", "axis", "min", "max", "label"]), "band");
+        const axis = entry.axis === undefined ? "x" : String(entry.axis).toLowerCase();
+        if (axis !== "x" && axis !== "y") fail("INVALID_PATCH", "band axis must be x or y");
+        const low = finiteNumber(entry.min, -Number.MAX_VALUE, Number.MAX_VALUE, "band.min");
+        const high = finiteNumber(entry.max, -Number.MAX_VALUE, Number.MAX_VALUE, "band.max");
+        if (low >= high) fail("INVALID_PATCH", "band.min must be smaller than band.max");
+        return {
+          id: entry.id === undefined ? `band:${index + 1}` : boundedText(entry.id, 160, "band.id"),
+          axis,
+          min: low,
+          max: high,
+          label: entry.label === undefined ? "" : String(entry.label).trim().slice(0, 60),
+        };
+      });
     }
     if (value.series_colors !== undefined) {
       assertKeys(value.series_colors, new Set(Object.keys(value.series_colors)), "series_colors");

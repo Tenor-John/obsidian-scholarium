@@ -428,6 +428,13 @@ test("an orphaned historical draft JSON body is concealed even when its fence is
   assert.equal(rendered.failures[0].target, 'Experiments/FTO.md');
 });
 
+test("a batch wrapper is removed along with an orphaned draft payload", () => {
+  const reply = '正文\n{"items":[' + JSON.stringify({ path: 'Research/Ideas/IDEA-003.md', content: '# Idea' }) + ']}';
+  const rendered = concealMalformedProtocolBlocks(reply);
+  assert.equal(rendered.text, '正文');
+  assert.equal(rendered.failures[0].target, 'Research/Ideas/IDEA-003.md');
+});
+
 test("scholarium-note-edit parses a legacy Experiments edit and preserves a human review table", () => {
   const reply = '```scholarium-note-edit\n' + JSON.stringify({
     path: 'Experiments/FTO.md', content: '# FTO\n\n0.5 M Na₂SO₄', reason: '移除电解质中的乙醇',

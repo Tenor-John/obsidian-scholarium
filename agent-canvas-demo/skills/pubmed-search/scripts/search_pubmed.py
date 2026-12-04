@@ -11,6 +11,11 @@ from urllib.error import HTTPError, URLError
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+_SHARED_DIR = Path(__file__).resolve().parents[2] / "_shared"
+if str(_SHARED_DIR) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DIR))
+import retrieval_reliability as rr
+
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 CONTACT = {"tool": "ResearchWeaver", "email": "research-weaver@localhost"}
 
@@ -51,30 +56,23 @@ def load_query(argv):
                 return raw
     return raw
 
-def http_get(url, params, attempts=2, timeout=30, delay=1.5):
-    """Non-crashing retry, mirrors the OpenAlex fetch helpers: a transient
-    network/HTTP error degrades to a labeled failure instead of a traceback."""
-    last_error = None
-    for attempt in range(attempts):
-        req = Request(f"{url}?{urlencode(params)}", headers={"User-Agent": "Scholarium/0.1 (mailto:research-weaver@localhost) pubmed-search"})
-        try:
-            opener = build_opener(ProxyHandler({}))
-            with opener.open(req, timeout=timeout) as r:
-                return r.read(), None
-        except HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", errors="ignore")[:400]
-            except Exception:
-                pass
-            last_error = f"HTTP {e.code} from NCBI: {body or e.reason}"
-        except URLError as e:
-            last_error = f"could not reach NCBI: {e.reason}"
-        except Exception as e:
-            last_error = f"unexpected error calling NCBI: {e}"
-        if attempt + 1 < attempts:
-            time.sleep(delay)
-    return None, last_error
+def http_get(url, params, attempts=2, timeout=30, delay=1.5, *, api_key="", executed_query="", call_log=None):
+    raw_bytes, tel = rr.reliable_request(
+        "pubmed",
+        f"{url}?{urlencode(params)}",
+        executed_query=executed_query,
+        has_key=bool(api_key),
+        expect_format="bytes",
+        max_attempts=attempts,
+        timeout=float(timeout),
+        base_delay=delay,
+        extra_secrets=[api_key] if api_key else None,
+    )
+    if call_log is not None:
+        call_log.append(tel)
+    if tel.get("status") in rr.ALL_FAILURE_STATUSES:
+        return None, f"[{tel.get('status')}] {tel.get('error_message')}"
+    return raw_bytes, None
 
 def is_invalid_key_error(error):
     """NCBI rejects a bad key with HTTP 400 'API key status invalid'.
@@ -188,21 +186,20 @@ def main():
         print(json.dumps({"error": "query required"}, ensure_ascii=False)); return 2
     api_key = load_api_key(root)
 
-    pmids, count, error = esearch(query, api_key)
+    pmids, count, error = esearch(rr.safe_load_input_text(query), api_key)
     if error:
+        fail_status = rr.STATUS_RATE_LIMITED if "429" in error else (rr.STATUS_AUTH_ERROR if "401" in error or "403" in error else (rr.STATUS_TIMEOUT if "timeout" in error.lower() else rr.STATUS_NETWORK_ERROR))
         if not api_key:
             error += " — no PubMed API key configured; get a free one at ncbi.nlm.nih.gov/account/settings (API Key Management) and save it to Scholarium/secrets/pubmed-api-key.txt."
         print(json.dumps({
-            "provider": "PubMed", "skill": "pubmed-search", "query": query,
+            "provider": "PubMed", "skill": "pubmed-search", "status": fail_status, "executor_completed": False, "query": query,
             "api_key_used": bool(api_key), "run_at": datetime.now(timezone.utc).isoformat(),
             "result_count_reported": None, "records": [], "error": error,
             "limitations": ["esearch request failed after retry; see error field", "no records retrieved this run"]
         }, ensure_ascii=False, indent=2))
         return 0
 
-    time.sleep(0.15 if api_key else 0.4)  # stay comfortably under the 10/s (keyed) or 3/s (unkeyed) ceiling
     summaries, summary_error = esummary(pmids, api_key)
-    time.sleep(0.15 if api_key else 0.4)
     abstracts = efetch_abstracts(pmids, api_key)
 
     records = []
@@ -213,8 +210,9 @@ def main():
         records.append(normalize(pmid, summary, abstracts.get(pmid)))
 
     key_rejected = bool(globals().get("_KEY_REJECTED"))
+    ok_status = rr.STATUS_PARTIAL_SUCCESS if (summary_error and records) else (rr.STATUS_SUCCESS if records else rr.STATUS_SUCCESS_EMPTY)
     print(json.dumps({
-        "provider": "PubMed", "skill": "pubmed-search", "query": query,
+        "provider": "PubMed", "skill": "pubmed-search", "status": ok_status, "executor_completed": True, "query": query,
         "api_key_used": bool(api_key) and not key_rejected,
         "api_key_rejected": key_rejected,
         "run_at": datetime.now(timezone.utc).isoformat(),

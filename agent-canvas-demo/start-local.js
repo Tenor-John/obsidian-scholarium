@@ -219,7 +219,7 @@ function proxyBridge(req, res, url) {
     // the generic 15-second UI timeout.  Treat it like Agent/Skill execution so
     // the query-refinement loop is not reported as a mysterious failure while
     // its real-record sampling is still running upstream.
-    const isLongBridgeRequest = /^\/v1\/(?:skills\/run|tasks|literature\/search)(?:\/|$)/.test(bridgePath);
+    const isLongBridgeRequest = /^\/v1\/(?:skills\/run|skill-runs|tasks|literature\/search)(?:\/|$)/.test(bridgePath);
     const timeout = isLongBridgeRequest ? LONG_BRIDGE_TIMEOUT_MS : SHORT_BRIDGE_TIMEOUT_MS;
     const upstream = http.request({ host: HOST, port: actualBridgePort, path: bridgePath, method: req.method, headers, timeout }, (upstreamResponse) => {
       res.writeHead(upstreamResponse.statusCode || 502, { ...upstreamResponse.headers, ...cors });

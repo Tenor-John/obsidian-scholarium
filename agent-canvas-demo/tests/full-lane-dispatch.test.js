@@ -12,6 +12,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
 const FIXTURE = path.join(__dirname, 'fixtures', 'fake-full-agent.js');
 const { startBridge } = require('./helpers/bridge-harness.js');
@@ -26,7 +27,7 @@ let runtimeDir;
 let promptCapturePath;
 let argvCapturePath;
 const request = (pathname, options = {}) => harness.request(pathname, {
-  method: options.method, body: options.body, auth: options.noAuth ? false : undefined,
+  method: options.method, body: options.body, auth: options.noAuth ? false : undefined, headers: options.headers,
 }).then((res) => ({ ...res, body: res.text }));
 
 async function waitForRun(id) {
@@ -89,7 +90,7 @@ test.before(async () => {
       // mirrors the real claude-full args so the per-category override is exercised
       'claude-full': { command: process.execPath, args: [FIXTURE, '--allowedTools', '{{tools}}', '{{prompt}}'], permission: 'full', sandbox: 'none', defaultTools: ['Read', 'Write', 'Glob', 'Grep', 'WebFetch'] },
       // prevention adapter with a WORKING sandbox (stands in for codex-full)
-      'codex-full': { command: process.execPath, args: [FIXTURE, '--prevent-escape', '{{prompt}}'], permission: 'full', sandbox: 'workspace-write' },
+      'codex-full': { command: process.execPath, args: [FIXTURE, '--prevent-escape', '--sandbox', 'workspace-write', '{{prompt}}'], permission: 'full', sandbox: 'workspace-write' },
       // claims a workspace-write sandbox but does not enforce it — the §1
       // boundary probe must catch exactly this case
       'codex-full-broken': { command: process.execPath, args: [FIXTURE, '{{prompt}}'], permission: 'full', sandbox: 'workspace-write' },
@@ -260,6 +261,29 @@ test('§1: codex-style workspace-write probe verifies prevention, and a broken s
   const brokenBody = JSON.parse(broken.body);
   assert.equal(brokenBody.ok, false);
   assert.match(brokenBody.checks.boundary, /^FAILED:/, 'a sandbox claim that does not hold must fail the probe');
+});
+
+test('repository edit stays bound to the confirmed Git root and reports files saved there', async () => {
+  const repo = path.join(workspace, 'repo-edit-fixture');
+  fs.mkdirSync(repo);
+  execFileSync('git', ['init', '-q', repo]);
+  fs.writeFileSync(path.join(repo, 'source.txt'), 'original\n');
+  const body = { category: 'edit_repository', workspace: repo, prompt: 'Edit the source and copy its previous content. FAKE_MODE=task-repository-edit' };
+  const post = (route, fields, confirmed) => request(route, { method: 'POST', body: fields, headers: confirmed ? { 'x-scholarium-user-confirmed': 'true' } : {} });
+  assert.equal((await post('/v1/full-tasks/preview', { ...body, workspace })).status, 400);
+  const preview = await post('/v1/full-tasks/preview', body);
+  assert.equal(preview.status, 201);
+  const { id, workspace: canonical } = JSON.parse(preview.body);
+  const payload = { ...body, workspace: canonical, previewId: id };
+  assert.equal((await post('/v1/full-tasks', payload, false)).status, 403);
+  assert.equal((await post('/v1/full-tasks', { ...payload, workspace }, true)).status, 409);
+  const dispatch = await post('/v1/full-tasks', payload, true);
+  assert.equal(dispatch.status, 202);
+  const run = await waitForRun(JSON.parse(dispatch.body).id);
+  assert.equal(run.status, 'completed');
+  assert.deepEqual(run.diff.added, ['output.txt']);
+  assert.deepEqual(run.diff.modified, ['source.txt']);
+  assert.equal(fs.readFileSync(path.join(repo, 'output.txt'), 'utf8'), 'original\n');
 });
 
 test('§1: a silent Write denial fails the probe (the read-only-lane failure mode)', async () => {

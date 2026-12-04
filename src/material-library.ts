@@ -5,11 +5,13 @@
 import * as De from "obsidian";
 import { schMaterialsRoot, schMaterialFolderFromPath, schMaterialSafeFolder } from "./folders";
 import {
+  schMaterialIsPlotData,
   schMaterialIsTiff,
   schMaterialNeedsNormalization,
   schMaterialOpenTiff,
   schMaterialPlotVersions,
   schOpenMaterialNormalization,
+  schExportWorkbookSheetsToTxt,
   schOpenMaterialWorkbench,
   installMaterialPlotting,
 } from "./material-plotting";
@@ -102,7 +104,6 @@ var Vs = class {
           let e = t.materialLibrary;
           this.data = { items: e.items || [], categories: e.categories || [], folders: e.folders || [], tagsByPath: e.tagsByPath || {} };
         } else this.data = { items: [], categories: [], folders: [] };
-        await this.loadGeneratedImages();
       } catch (t) {
         console.error("[MaterialLibrary] \u52A0\u8F7D\u5931\u8D25:", t),
           (this.data = { items: [], categories: [], folders: [] });
@@ -148,8 +149,38 @@ var Vs = class {
       this.data.tagsByPath[item.path] = [...new Set(value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))];
       await this.save(); this.rerender();
     }
+    derivedTxtFor(item) {
+      if (!item || !/\.(xlsx|xls)$/i.test(String(item.path || ""))) return [];
+      const p = String(item.path);
+      const slash = p.lastIndexOf("/");
+      const dirPath = slash >= 0 ? p.slice(0, slash) : "";
+      const stem = (slash >= 0 ? p.slice(slash + 1) : p).replace(/\.(xlsx|xls)$/i, "");
+      const prefixLower = ((dirPath ? dirPath + "/" : "") + stem + "_").toLowerCase();
+      const dir = dirPath ? this.app.vault.getAbstractFileByPath?.(dirPath) : null;
+      const registered = new Map((this.data?.items || []).map((entry) => [entry.path, entry]));
+      const out = [];
+      if (dir instanceof De.TFolder) {
+        for (const child of dir.children || []) {
+          if (child instanceof De.TFile && /\.(txt|tsv)$/i.test(child.path) && child.path.toLowerCase().startsWith(prefixLower)) {
+            const sheetSuffix = child.name.slice(stem.length + 1).replace(/\.(txt|tsv)$/i, "");
+            const base = registered.get(child.path) || {
+              id: `vault:${child.path}`,
+              path: child.path,
+              name: child.name,
+              category: item.category || "",
+              addedAt: new Date(child.stat.mtime).toISOString(),
+              discovered: true,
+            };
+            out.push({ ...base, sheetSuffix });
+          }
+        }
+      }
+      return out;
+    }
     plotsFor(item) {
-      return item ? this.generatedItems.filter((plot) => plot.sourcePath === item.path) : [];
+      if (!item) return [];
+      const allowed = new Set([item.path, ...this.derivedTxtFor(item).map((c) => c.path)]);
+      return this.generatedItems.filter((plot) => allowed.has(plot.sourcePath));
     }
     async save() {
       try {
@@ -280,7 +311,8 @@ var Vs = class {
               .querySelectorAll(".mat-sb-item")
               .forEach((u) => u.removeClass("active")),
               c.addClass("active"),
-              onSelect ? onSelect() : ((this.currentFolder = "all"), (this.currentCategory = a)),
+              onSelect ? onSelect() : ((this.currentFolder = "all"), (this.currentCategory = a), (this.activeTags = new Set()), (this.searchText = ""), this.container?.querySelector(".mat-search-input") && (this.container.querySelector(".mat-search-input").value = "")),
+              this.renderSidebar(t, e),
               this.renderGallery(e);
           }),
           c
@@ -325,16 +357,17 @@ var Vs = class {
       t.createDiv({ cls: "mat-sb-divider" });
       t.createDiv({ cls: "mat-sb-section-label", text: "标签分类" });
       let ci = 1;
+      const availableItems = this.allItems();
       for (let n of this.data.categories) {
-        let a = this.data.items.filter((c) => c.category === n).length,
+        let a = availableItems.filter((c) => c.category === n).length,
           l = s(`\u{1F4C1} ${n}`, n, a, ci);
         l.addEventListener("contextmenu", (c) => {
           c.preventDefault(), this.showCategoryMenu(l, n, t, e);
         });
         ci++;
       }
-      let i = this.data.items.filter((n) => !n.category).length;
-      i > 0 && s("\u{1F4C1} \u672A\u5206\u7C7B", "__uncategorized__", i, ci),
+      let i = availableItems.filter((n) => !n.category).length;
+      (i > 0 || this.data.items.some((n) => !n.category)) && s("\u{1F4C1} \u672A\u5206\u7C7B", "__uncategorized__", i, ci),
         t.createDiv({ cls: "mat-sb-divider" });
       let r = t.createEl("button", {
         text: "+ \u65B0\u5EFA\u5206\u7C7B",
@@ -344,6 +377,23 @@ var Vs = class {
     }
     renderGallery(t) {
       t.empty(), t.addClass("mat-gallery");
+      if (this.currentCategory !== "all") {
+        const missing = this.data.items.filter(item => (this.currentCategory === "__uncategorized__" ? !item.category : item.category === this.currentCategory) && !(this.app.vault.getAbstractFileByPath(item.path) instanceof De.TFile));
+        if (missing.length) {
+          const notice = t.createDiv({ cls: "mat-missing-notice" });
+          const headRow = notice.createDiv({ cls: "mat-missing-notice-head" });
+          headRow.createEl("span", { text: `⚠ ${missing.length} 条历史素材的原文件已移走或删除` });
+          const cleanBtn = headRow.createEl("button", { cls: "mat-missing-clean-btn", text: "清理失效记录" });
+          cleanBtn.onclick = async () => {
+            const missingIds = new Set(missing.map((m) => m.id));
+            this.data.items = this.data.items.filter((entry) => !missingIds.has(entry.id));
+            await this.save();
+            this.rerender();
+          };
+          const listWrap = notice.createDiv({ cls: "mat-missing-notice-list" });
+          for (const item of missing) listWrap.createEl("div", { text: item.path });
+        }
+      }
       let e = this.currentFolder === "all" ? this.allItems() : this.folderItems(this.currentFolder);
       if (this.activeTags?.size) e = e.filter(item => [...this.activeTags].every(tag => this.tagsFor(item).includes(tag)));
       if (
@@ -362,6 +412,15 @@ var Vs = class {
             String(r.category || "").toLowerCase().includes(i) ||
             String(r.path || "").toLowerCase().includes(i) || this.tagsFor(r).some(tag => tag.toLowerCase().includes(i)),
         );
+      }
+      if (!this.searchText) {
+        const groupedTxtPaths = new Set();
+        for (const entry of e) {
+          if (/\.(xlsx|xls)$/i.test(String(entry.path || ""))) {
+            for (const sub of this.derivedTxtFor(entry)) groupedTxtPaths.add(sub.path);
+          }
+        }
+        if (groupedTxtPaths.size) e = e.filter((entry) => !groupedTxtPaths.has(entry.path));
       }
       if (((this.filteredItems = e), this.setupDragDrop(t), e.length === 0)) {
         let i = t.createDiv({ cls: "mat-empty" });
@@ -400,7 +459,7 @@ var Vs = class {
         });
         s.addEventListener("dragend", () => s.removeClass("mat-card-dragging"));
       }
-      if (((i === "image" && !schMaterialIsTiff(e)) || (i === "spreadsheet" && latestPlot)) && r instanceof De.TFile) {
+      if (((i === "image" && !schMaterialIsTiff(e)) || ((i === "spreadsheet" || schMaterialIsPlotData(e)) && latestPlot)) && r instanceof De.TFile) {
         const previewFile = latestPlot ? this.app.vault.getAbstractFileByPath(latestPlot.path) : r;
         let g = previewFile instanceof De.TFile ? this.app.vault.getResourcePath(previewFile) : "";
         n.createEl("img", {
@@ -503,6 +562,10 @@ var Vs = class {
         badge.setCssStyles({ background: "color-mix(in srgb, " + catCol + " 15%, transparent)", color: catCol });
       }
       for (const label of this.tagsFor(e)) meta.createEl("span", { text: label, cls: "mat-badge" });
+      const subTxtsForCard = this.derivedTxtFor(e);
+      if (subTxtsForCard.length) {
+        meta.createEl("span", { text: `含 ${subTxtsForCard.length} 个子表 TXT`, cls: "mat-badge mat-excel-sub-badge" });
+      }
       if (e.addedAt) {
         let dt = new Date(e.addedAt);
         let mm = String(dt.getMonth() + 1).padStart(2, "0");
@@ -514,8 +577,8 @@ var Vs = class {
         let szStr = sz < 1024 ? sz + " B" : sz < 1048576 ? (sz / 1024).toFixed(1) + " KB" : (sz / 1048576).toFixed(1) + " MB";
         meta.createEl("span", { text: szStr, cls: "mat-card-size" });
       }
-      if (e.discovered && i !== "spreadsheet" && !schMaterialIsTiff(e)) s.addEventListener("click", (event) => { if (!(event.target instanceof Element && event.target.closest("button")) && r instanceof De.TFile) void this.app.workspace.getLeaf(false).openFile(r); });
-      if (i === "spreadsheet") s.addEventListener("click", (event) => {
+      if (e.discovered && i !== "spreadsheet" && !schMaterialIsPlotData(e) && !schMaterialIsTiff(e)) s.addEventListener("click", (event) => { if (!(event.target instanceof Element && event.target.closest("button")) && r instanceof De.TFile) void this.app.workspace.getLeaf(false).openFile(r); });
+      if (i === "spreadsheet" || schMaterialIsPlotData(e)) s.addEventListener("click", (event) => {
         const target = event.target instanceof Element ? event.target : null;
         if (!(target && target.closest("button"))) this.selectDataItem(e);
       });
@@ -533,35 +596,59 @@ var Vs = class {
       const host = this.detailHost;
       if (!host) return;
       host.empty();
-      const item = [...this.allItems(), ...this.folderItems(this.currentFolder === "all" ? "" : this.currentFolder)].find((entry) => entry.id === this.selectedDataItemId && es(entry.path) === "spreadsheet");
+      const item = [...this.allItems(), ...this.folderItems(this.currentFolder === "all" ? "" : this.currentFolder)].find((entry) => entry.id === this.selectedDataItemId && (es(entry.path) === "spreadsheet" || schMaterialIsPlotData(entry)));
       host.classList.toggle("mat-data-detail-open", !!item);
       if (!item) return;
       const plots = this.plotsFor(item);
+      const subTxts = this.derivedTxtFor(item);
       const file = this.app.vault.getAbstractFileByPath(item.path);
       const head = host.createDiv({ cls: "mat-data-detail-head" });
       const headCopy = head.createDiv({ cls: "mat-data-detail-title" });
       headCopy.createEl("strong", { text: file instanceof De.TFile ? file.name : item.name });
-      headCopy.createEl("span", { text: `${plots.length} 个图表版本 · ${item.path}` });
+      headCopy.createEl("span", { cls: "mat-data-detail-count", text: `${plots.length} 个图表版本${subTxts.length ? ` · ${subTxts.length} 个关联 TXT` : ""}` });
+      headCopy.createEl("span", { cls: "mat-data-detail-path", text: item.path, attr: { title: item.path } });
       const close = head.createEl("button", { text: "✕", cls: "mat-data-detail-close", attr: { title: "关闭图表列表" } });
       close.onclick = () => { this.selectedDataItemId = null; this.renderGallery(this.galleryHost); };
       if (schMaterialNeedsNormalization(item)) {
-        const empty = host.createDiv({ cls: "mat-data-detail-empty" });
-        empty.createEl("strong", { text: "此文件需先规范化为 CSV" });
-        empty.createEl("span", { text: "工作簿不会直接绘图：选哪个工作表、哪一行当表头、公式取缓存值还是保留公式，都是必须留痕的决定。先生成带源哈希的 UTF-8 CSV，再由你明确打开绘图。" });
-        const normalize = empty.createEl("button", { text: "选择工作表并规范化", cls: "mod-cta" });
+        const actions = head.createDiv({ cls: "mat-data-detail-tools" });
+        const splitTxtBtn = actions.createEl("button", { text: "拆分工作表为 TXT" });
+        splitTxtBtn.onclick = async () => {
+          splitTxtBtn.disabled = true;
+          try { await schExportWorkbookSheetsToTxt(this, item); }
+          finally { splitTxtBtn.disabled = false; }
+        };
+        const normalize = actions.createEl("button", { text: "导出为规范化 CSV", cls: "mod-cta" });
         normalize.onclick = () => schOpenMaterialNormalization(this, item);
-        return;
+      }
+      if (subTxts.length) {
+        const subBox = host.createDiv({ cls: "mat-excel-subtxt-box" });
+        subBox.createDiv({ cls: "mat-excel-subtxt-title", text: `关联工作表 TXT（${subTxts.length}）` });
+        const subList = subBox.createDiv({ cls: "mat-excel-subtxt-list" });
+        subTxts.forEach((sub) => {
+          const row = subList.createDiv({ cls: "mat-excel-subtxt-row" });
+          row.createEl("span", { cls: "mat-excel-sheet-tag", text: sub.sheetSuffix || "TXT" });
+          row.createEl("code", { cls: "mat-excel-subtxt-name", text: sub.name, attr: { title: sub.path } });
+          const act = row.createDiv({ cls: "mat-excel-subtxt-actions" });
+          const plotSubBtn = act.createEl("button", { text: "📈 绘图", cls: "mod-cta" });
+          plotSubBtn.onclick = () => schOpenMaterialWorkbench(this, sub);
+          const openSubBtn = act.createEl("button", { text: "打开文件" });
+          openSubBtn.onclick = () => {
+            const tf = this.app.vault.getAbstractFileByPath(sub.path);
+            if (tf instanceof De.TFile) void this.app.workspace.getLeaf(false).openFile(tf);
+          };
+        });
       }
       if (!plots.length) {
         const empty = host.createDiv({ cls: "mat-data-detail-empty" });
         empty.createEl("strong", { text: "这个数据还没有生成图表" });
-        empty.createEl("span", { text: "点击数据卡片上的绘图按钮进入画图面板。" });
-        const draw = empty.createEl("button", { text: "开始绘图", cls: "mod-cta" });
+        empty.createEl("span", { text: subTxts.length ? "可直接点击上方子表 TXT 的「📈 绘图」，或直接绘制当前 Excel 工作簿。" : "点击数据卡片上的绘图按钮进入画图面板。" });
+        const draw = empty.createEl("button", { text: "直接绘制此工作簿", cls: "mod-cta" });
         draw.onclick = () => schOpenMaterialWorkbench(this, item);
         return;
       }
       const list = host.createDiv({ cls: "mat-data-plot-list" });
       plots.forEach((plot, index) => {
+        const plotSourceItem = subTxts.find((s) => s.path === plot.sourcePath) || item;
         const card = list.createDiv({ cls: "mat-data-plot-card" });
         const imageWrap = card.createDiv({ cls: "mat-data-plot-image" });
         const imageFile = this.app.vault.getAbstractFileByPath(plot.path);
@@ -574,10 +661,10 @@ var Vs = class {
         body.createEl("code", { text: plot.path, attr: { title: plot.path } });
         const actions = card.createDiv({ cls: "mat-data-plot-actions" });
         actions.createEl("button", { text: "放大" }).onclick = () => this.showLightbox(plots, index);
-        actions.createEl("button", { text: "修改" }).onclick = () => schOpenMaterialWorkbench(this, item, { file: plot.manifestPath, manifest: plot.manifest });
+        actions.createEl("button", { text: "修改" }).onclick = () => schOpenMaterialWorkbench(this, plotSourceItem, { file: plot.manifestPath, manifest: plot.manifest });
         actions.createEl("button", { text: "复制地址" }).onclick = () => this.copyFileAddress(plot.path);
         const remove = actions.createEl("button", { text: "删除", cls: "mat-data-plot-delete" });
-        remove.onclick = () => this.deleteGeneratedVersion(item, plot);
+        remove.onclick = () => this.deleteGeneratedVersion(plotSourceItem, plot);
       });
     }
     async deleteGeneratedVersion(item, plot) {

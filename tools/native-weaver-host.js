@@ -176,8 +176,11 @@ var schNativeWeaverHost = (() => {
       venue: String(item && item.venue || "").slice(0, 500),
       abstract: String(item && item.abstract || "").slice(0, 2000),
       pipelineRunId: String(item && item.pipelineRunId || "").slice(0, 120),
+      pipelineTopic: String(item && item.pipelineTopic || "").slice(0, 200),
+      batchName: String(item && item.batchName || "").slice(0, 200),
       batchId: String(item && item.batchId || "").slice(0, 240),
       workspace: String(item && item.workspace || "").slice(0, 2000),
+      downloadFolder: String(item && item.downloadFolder || "").slice(0, 1000),
     })).filter((item) => item.id && /^https?:\/\/\S+$/i.test(item.url));
   }
 
@@ -211,11 +214,17 @@ var schNativeWeaverHost = (() => {
   }
 
   async function openVaultFile(view, value) {
-    const target = String(value || "").replace(/\\/g, "/");
+    let target = String(value || "").replace(/\\/g, "/");
     if (!target || target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("../") || !target.toLowerCase().endsWith(".md")) {
       throw new Error("只能打开当前 Vault 内的 Markdown 文件");
     }
     if (!view.app?.workspace?.openLinkText) throw new Error("当前 Scholarium 宿主不能打开 Vault 文件");
+    if (view.app?.vault && !view.app.vault.getAbstractFileByPath(target)) {
+      const candidates = (view.app.vault.getMarkdownFiles?.() || [])
+        .filter((f) => f.path.replace(/\\/g, "/").toLowerCase().endsWith("/" + target.toLowerCase()))
+        .sort((a, b) => ((b.stat?.mtime || 0) - (a.stat?.mtime || 0)));
+      if (candidates.length) target = candidates[0].path;
+    }
     await view.app.workspace.openLinkText(target, "", true);
   }
 
@@ -553,6 +562,81 @@ var schNativeWeaverHost = (() => {
     return { model, longContext, adapters: names, file: path.basename(file) };
   }
 
+  function readSelectedAgentModel(fs, file, agentId) {
+    if (["kimi-readonly", "qodercn-readonly", "antigravity-readonly"].includes(agentId)) {
+      const adapter = readProfileConfig(fs, file).conf.adapters?.[agentId];
+      if (!adapter || !Array.isArray(adapter.args)) throw new Error("请先验证并接入此 CLI");
+      const spec = JSON.parse(adapter.args[2]);
+      return { supported: true, model: modelOfArgs(spec.args), longContext: false };
+    }
+    if (agentId !== "codex") return readAgentModel(fs, file, agentId);
+    const adapter = codexAdapter(readProfileConfig(fs, file).conf);
+    return { supported: true, model: modelOfArgs(adapter.args) || "", longContext: false };
+  }
+  function applySelectedAgentModel(fs, file, agentId, choice) {
+    if (["kimi-readonly", "qodercn-readonly", "antigravity-readonly"].includes(agentId)) {
+      const model = String(choice?.model || "").trim();
+      if (model && !MODEL_ID.test(model)) throw new Error("模型名称不合法");
+      const { conf } = readProfileConfig(fs, file);
+      const adapter = conf.adapters?.[agentId];
+      if (!adapter || !Array.isArray(adapter.args)) throw new Error("请先验证并接入此 CLI");
+      const spec = JSON.parse(adapter.args[2]);
+      spec.args = argsWithoutModel(spec.args);
+      if (model) {
+        const at = spec.args.findIndex((arg) => arg === "-p" || arg === "acp");
+        spec.args.splice(at < 0 ? spec.args.length : at, 0, "--model", model);
+      }
+      adapter.args[2] = JSON.stringify(spec); writeSecrets(file, conf); return;
+    }
+    if (agentId !== "codex") return applyAgentModel(fs, file, choice);
+    const model = String(choice?.model || "").trim();
+    if (model && !MODEL_ID.test(model)) throw new Error("模型名称不合法");
+    const { conf } = readProfileConfig(fs, file);
+    const adapter = codexAdapter(conf);
+    adapter.args = argsWithoutModel(adapter.args);
+    if (model) {
+      const stdin = adapter.args.lastIndexOf("-");
+      adapter.args.splice(stdin < 0 ? adapter.args.length : stdin, 0, "--model", model);
+    }
+    writeSecrets(file, conf);
+  }
+  function scanCodexModels(fs) {
+    const path = require("path"), os = require("os");
+    const cache = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".codex", "models_cache.json"), "utf8"));
+    const models = (Array.isArray(cache.models) ? cache.models : []).filter(m => m && m.visibility === "list" && typeof m.slug === "string").map(m => ({ id: m.slug, label: m.display_name || m.slug }));
+    return { host: "Codex 本地模型缓存", models, configured: [], aliases: [], note: "缓存可能不是当前账号的完整可用列表；实际可用性由官方 CLI 确认。" };
+  }
+  async function scanOfficialModels(id) {
+    const kimi = id === "kimi-readonly";
+    const agy = id === "antigravity-readonly";
+    const result = await runReadOnly(runtimeNodeExe(), { cli: [kimi ? "kimi" : agy ? "agy" : "qoderclicn"], args: kimi ? ["provider", "list", "--json"] : agy ? ["models"] : ["--list-models"], prompt: "none" }, { timeoutMs: 30000 });
+    if (result.code !== 0 || result.timedOut) throw new Error("无法读取模型列表，请先检查官方账号登录与额度");
+    let models;
+    if (kimi) models = Object.keys(JSON.parse(result.stdout).models || {}).map(id => ({ id, label: id }));
+    else models = result.stdout.split(/\r?\n/).map(x => x.trim()).filter(x => x && x !== "MODEL").map(x => ({ id: x.split(/\s+/)[0], label: x }));
+    return { host: kimi ? "Kimi Code" : agy ? "Antigravity" : "Qoder CN", models, configured: [], aliases: [], note: "以官方账号返回的可用性为准。" };
+  }
+
+  async function nativeCliCommand(agentId, command) {
+    const backends = {
+      codex: "codex", claude: "claude", "claude-research": "claude",
+      "opencode-readonly": "opencode", "kimi-readonly": "kimi",
+      "qodercn-readonly": "qoderclicn", "antigravity-readonly": "agy",
+    };
+    const cli = Object.hasOwn(backends, agentId) ? backends[agentId] : null;
+    if (!cli) throw new Error("当前 Agent 未接入 CLI 命令。");
+    if (command === "version") {
+      const result = await runReadOnly(runtimeNodeExe(), { cli, args: ["--version"], prompt: "none" }, { timeoutMs: 15000 });
+      if (result.code !== 0 || result.timedOut) throw new Error(`${cli} 版本查询失败。`);
+      return `${cli} · ${result.stdout.trim() || "未返回版本号"}`;
+    }
+    if (command === "models" && ["kimi", "qoderclicn", "agy"].includes(cli)) {
+      const result = await scanOfficialModels(agentId);
+      return `${result.host} · 可用模型（${result.models.length}）\n${result.models.map((item) => `- ${item.id}`).join("\n") || "没有返回模型"}`;
+    }
+    throw new Error("当前 CLI 未接入这个命令。可用命令取决于所选 Agent。");
+  }
+
   /* --------------------------------------- 联网与其他 Agent 的只读接入 --- */
   /*
    * Codex 网页搜索：在本库运行时配置里 codex 适配器的参数上加
@@ -674,19 +758,83 @@ function locate(names) {
 }
 const target = locate(spec.cli);
 if (!target) fail([].concat(spec.cli).join(" / ") + " 没有安装，或不在 PATH 中（或无法安全启动）");
+function runKimiAcp(child, input, onComplete) {
+  const lines = require("readline").createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let sessionId;
+  let pending = 1;
+  const send = (body) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
+  const request = (id, method, params) => { pending = id; send({ id, method, params }); };
+  function finish(error) {
+    pending = 0;
+    if (error) process.stderr.write("[scholarium] Kimi: " + error + "\n");
+    else onComplete();
+    child.stdin.end();
+  }
+  lines.on("line", (line) => {
+    if (!pending) return;
+    let message;
+    try { message = JSON.parse(line); } catch (_) { return; }
+    if (message.method === "session/update") {
+      const { sessionId: updateSession, update } = message.params || {};
+      if (updateSession === sessionId && update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") process.stdout.write(update.content.text);
+      return;
+    }
+    if (message.method && message.id != null) {
+      if (message.method === "session/request_permission") send({ id: message.id, result: { outcome: { outcome: "cancelled" } } });
+      else send({ id: message.id, error: { code: -32601, message: "Unsupported client operation" } });
+      return;
+    }
+    if (message.id !== pending) return;
+    if (message.error) return finish(message.error.message || "请求失败");
+    if (pending === 1) {
+      if (message.result?.protocolVersion !== 1) return finish("不支持的 ACP 版本");
+      request(2, "session/new", { cwd: process.cwd(), mcpServers: [] });
+    } else if (pending === 2) {
+      sessionId = message.result?.sessionId;
+      if (!sessionId) return finish("没有返回会话 ID");
+      request(3, "session/prompt", { sessionId, prompt: [{ type: "text", text: input }] });
+    } else {
+      const stopReason = message.result?.stopReason;
+      finish(stopReason === "end_turn" ? null : "本轮未完成（" + (stopReason || "无结束状态") + "）");
+    }
+  });
+  request(1, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+}
 const run = (raw) => {
   let input = raw;
   const args = [...target.pre, ...spec.args];
   if (spec.prompt === "arg") {
     input = input.trim();
     const limit = spec.maxArg || 28000;
-    if (input.length > limit) fail("这轮发给 " + [].concat(spec.cli)[0] + " 的内容有 " + input.length + " 字，超过它能通过命令行接收的约 " + limit + " 字；请新建一段对话再问");
+    if (input.length > limit) fail([].concat(spec.cli)[0] + " 当前通过命令行参数接收输入，本轮内容约 " + input.length + " 字，超过约 " + limit + " 字。可在当前会话改用支持长输入的 Agent，或缩短附带内容后重试。");
     args.push(input);
   }
-  const child = cp.spawn(target.file, args, { stdio: [spec.prompt === "stdin" ? "pipe" : "ignore", "inherit", "inherit"], env: { ...process.env, ...(spec.env || {}) }, windowsHide: true, shell: false });
-  if (spec.prompt === "stdin") { child.stdin.on("error", () => {}); child.stdin.end(input); }
+  const streamJson = spec.prompt === "agy-stream-json";
+  const kimiAcp = spec.prompt === "kimi-acp";
+  const pipeOutput = streamJson || kimiAcp;
+  const pipeInput = spec.prompt === "stdin" || pipeOutput;
+  const child = cp.spawn(target.file, args, { stdio: [pipeInput ? "pipe" : "ignore", pipeOutput ? "pipe" : "inherit", "inherit"], env: { ...process.env, ...(spec.env || {}) }, windowsHide: true, shell: false });
+  let receivedResult = false;
+  if (streamJson) {
+    const lines = require("readline").createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on("line", (line) => {
+      let event;
+      try { event = JSON.parse(line); } catch (_) { return; }
+      if (event?.event !== "result" || typeof event.result?.response !== "string" || event.result.is_error) return;
+      receivedResult = true;
+      process.stdout.write(event.result.response + "\n");
+    });
+  }
+  if (pipeInput) {
+    child.stdin.on("error", () => {});
+    if (kimiAcp) runKimiAcp(child, input, () => { receivedResult = true; });
+    else child.stdin.end(streamJson ? JSON.stringify({ event: "user", message: { content: input } }) + "\n" : input);
+  }
   child.on("error", (error) => fail(error.message));
-  child.on("close", (code) => process.exit(code === null ? 1 : code));
+  child.on("close", (code) => {
+    if (code === 0 && pipeOutput && !receivedResult) fail([].concat(spec.cli)[0] + " 没有返回完整回复，请检查 CLI 版本和运行诊断。");
+    process.exitCode = code === null ? 1 : code;
+  });
 };
 if (spec.prompt === "none") run("");
 else {
@@ -702,10 +850,55 @@ else {
     webfetch: "allow", websearch: "allow", codesearch: "allow", todoread: "allow",
   };
 
+  function withStdinPrompt(spec) {
+    if (spec.prompt !== "arg") return spec;
+    const cli = [].concat(spec.cli)[0];
+    if (spec.args?.at(-1) !== (cli === "hermes" ? "-q" : "-p")) return spec;
+    const printFlags = {
+      kimi: ["--plan", "acp"],
+      qoderclicn: ["-p"],
+      qodercli: ["-p"],
+      gemini: [],
+      qwen: [],
+      agy: ["--input-format", "stream-json", "--output-format", "stream-json"],
+      hermes: ["--query-file", "-"],
+    };
+    if (!Object.hasOwn(printFlags, cli)) return spec;
+    const { maxArg: _maxArg, ...rest } = spec;
+    const prompt = { agy: "agy-stream-json", kimi: "kimi-acp" }[cli] || "stdin";
+    return { ...rest, args: [...spec.args.slice(0, -1), ...printFlags[cli]], prompt };
+  }
+
+  function upgradeReadOnlyPromptTransports(conf) {
+    let changed = false;
+    for (const adapter of Object.values(conf.adapters || {})) {
+      if (!adapter?.readOnlyProbe || adapter.promptTransport !== "stdin" || adapter.args?.[0] !== "-e" || adapter.args.length !== 3) continue;
+      const [, wrapper, encoded] = adapter.args;
+      if (typeof wrapper !== "string" || !wrapper.includes('const spec = JSON.parse(process.argv[1]);') || !wrapper.includes('const target = locate(spec.cli);')) continue;
+      let spec;
+      try { spec = JSON.parse(encoded); } catch (_) { continue; }
+      if (!spec || !Array.isArray(spec.args)) continue;
+      const next = withStdinPrompt(spec);
+      if (next === spec && wrapper === READONLY_WRAPPER) continue;
+      adapter.args = ["-e", READONLY_WRAPPER, JSON.stringify(next)];
+      changed = true;
+    }
+    return changed;
+  }
+
+  function upgradeReadOnlyPromptFile(file) {
+    const fs = require("fs");
+    if (!fs.existsSync(file)) return false;
+    const { conf } = readProfileConfig(fs, file);
+    if (!upgradeReadOnlyPromptTransports(conf)) return false;
+    writeSecrets(file, conf);
+    return true;
+  }
+
   function readOnlyCatalog() {
     const os = require("os");
     const path = require("path");
-    return {
+    const catalog = {
       opencode: {
         label: "opencode",
         capability: "可以读取、搜索当前工作区的文件，可以 webfetch / websearch 联网（websearch 经 Exa，对任何服务商开放）；编辑、写入、运行命令、启动子代理一律拒绝（opencode 权限配置 deny，全局与 build agent 两层）。",
@@ -724,7 +917,7 @@ else {
       },
       hermes: {
         label: "Hermes Agent",
-        capability: "只启用网页工具（联网搜索、读取网页；没有配置搜索服务时 Hermes 自动用免密钥的 Exa / Parallel / Firecrawl / Keenable 轮换）；不能读写本机文件、不能运行命令。提问通过命令行参数传入，单轮约 2.8 万字以内。",
+        capability: "只启用网页工具（联网搜索、读取网页；没有配置搜索服务时 Hermes 自动用免密钥的 Exa / Parallel / Firecrawl / Keenable 轮换）；不能读写本机文件、不能运行命令。",
         spec: {
           cli: ["hermes"],
           args: ["chat", "--oneshot", "-Q", "-t", "web", "-q"],
@@ -738,12 +931,23 @@ else {
         unsupported: "OpenClaw 的工具权限只能写在它自己的全局配置（openclaw.json）里，通常还要经过它的 Gateway 运行，没有可按次指定的只读方式；Scholarium 不修改你的 OpenClaw 配置，所以暂不接入对话车道。",
       },
       kimi: {
-        label: "Kimi CLI",
-        capability: "Kimi 计划模式：只用只读工具（读文件、搜索、联网搜索 / 抓取网页取决于你的 Kimi 账号）；不写文件、不运行命令。提问通过命令行参数传入，单轮约 2.8 万字以内。",
-        spec: { cli: ["kimi"], args: ["--plan", "--quiet", "-p"], prompt: "arg", maxArg: 28000 },
+        label: "Kimi Code CLI",
+        capability: "使用专用 Agent 文件，仅开放 Read、Grep、Glob，验证后接入。",
+        spec: { cli: ["kimi"], args: ["--agent-file", path.join(os.tmpdir(), "scholarium-kimi-readonly-agent.md"), "-p"], prompt: "arg", maxArg: 28000 },
+      },
+      qodercn: {
+        label: "Qoder CN CLI",
+        capability: "使用中国版账号，禁用内置工具并关闭默认 MCP；验证后接入纯对话。",
+        spec: { cli: ["qoderclicn"], args: ["--model", "Fast", "--tools", "", "--strict-mcp-config", "-p"], prompt: "arg", maxArg: 28000 },
+      },
+      antigravity: {
+        label: "Antigravity CLI",
+        capability: "禁用文件写入、命令和 MCP，验证后接入；账号额度耗尽时无法验证。",
+        spec: { cli: ["agy"], args: ["--mode", "plan", "--settings", JSON.stringify({ permissions: { deny: ["write_file(*)", "command(*)", "unsandboxed(*)", "execute_url(*)", "mcp(*)"] } }), "-p"], prompt: "arg", maxArg: 28000 },
       },
       qoder: {
         label: "Qoder CLI",
+        unsupported: "当前 Qoder CLI 已不支持旧适配器的 plan 权限参数；需要重新验证非交互权限后才能接入。",
         capability: "Qoder 计划模式（--permission-mode plan）：只读工具；不写文件、不运行命令。提问通过命令行参数传入。",
         spec: { cli: ["qodercli", "qoder"], args: ["--permission-mode", "plan", "-p"], prompt: "arg", maxArg: 28000 },
       },
@@ -768,6 +972,10 @@ else {
         spec: { cli: ["cursor-agent"], args: ["-p", "--output-format", "text"], prompt: "arg", maxArg: 28000 },
       },
     };
+    for (const item of Object.values(catalog)) {
+      if (item.spec) item.spec = withStdinPrompt(item.spec);
+    }
+    return catalog;
   }
 
   function runtimeNodeExe() {
@@ -777,6 +985,32 @@ else {
     const exe = path.join(schRuntimeRoot(), "versions", SCH_RUNTIME_RELEASE.version, "core", "runtime", "node", process.platform === "win32" ? "node.exe" : "bin/node");
     if (!fs.existsSync(exe)) throw new Error("本机运行时还没有安装好：先在织研者点「连接运行时」");
     return exe;
+  }
+
+  const OFFICIAL_CLI = {
+    codex: { label: "Codex", cli: "codex", login: "codex login", check: ["login", "status"] },
+    kimi: { label: "Kimi Code", cli: "kimi", login: "kimi login", check: ["provider", "list"] },
+    antigravity: { label: "Antigravity", cli: "agy", login: "agy", check: ["models"] },
+    qodercn: { label: "Qoder CN", cli: "qoderclicn", login: "qoderclicn login", check: ["--list-models"] },
+    qoder: { label: "Qoder 国际版", cli: "qodercli", login: "qodercli login", check: ["--list-models"] },
+  };
+  async function officialCliStatus(id) {
+    const item = OFFICIAL_CLI[id];
+    if (!item) throw new Error("未知 CLI");
+    const result = await runReadOnly(runtimeNodeExe(), { cli: [item.cli], args: item.check, prompt: "none" }, { timeoutMs: 30000 });
+    if (result.timedOut) return { ok: false, text: "检测超时，请在官方 CLI 中检查登录和网络。" };
+    if (result.code !== 0) return { ok: false, text: /没有安装/.test(result.stderr) ? "未找到 CLI。" : "未能读取状态或模型列表，请在官方 CLI 检查登录、额度和网络。" };
+    if (id === "codex") return { ok: true, text: /ChatGPT/i.test(result.stdout + result.stderr) ? "已使用 ChatGPT 登录" : "CLI 状态已读取，请在官方 CLI 确认登录方式。" };
+    if (id === "kimi") return { ok: true, text: /source=oauth/i.test(result.stdout) ? "已配置 OAuth；模型和额度请在 Kimi CLI 中查看。" : "已读取服务配置；登录方式请在 Kimi CLI 中确认。" };
+    const lines = result.stdout.split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 50);
+    return { ok: true, text: `已读取官方 CLI 模型列表（${lines.length} 行）；账号和额度以官方界面为准。`, models: lines };
+  }
+  function openOfficialCli(id) {
+    const item = OFFICIAL_CLI[id];
+    if (!item) throw new Error("未知 CLI");
+    if (process.platform !== "win32") throw new Error("当前仅支持在 Windows 打开交互式登录终端");
+    const child = require("child_process").spawn(process.env.ComSpec || "cmd.exe", ["/k", item.login], { detached: true, windowsHide: false, stdio: "ignore" });
+    child.on("error", () => {}); child.unref();
   }
 
   /** Run the wrapper exactly as the Bridge will. */
@@ -821,7 +1055,7 @@ else {
     let nodeExe = "";
     try { nodeExe = runtimeNodeExe(); } catch (_) { nodeExe = ""; }
     const failures = readOnlyFailures(view.plugin);
-    const checks = Object.entries(readOnlyCatalog()).map(async ([id, item]) => {
+    const checks = Object.entries(readOnlyCatalog()).filter(([id]) => id !== "hermes" && id !== "openclaw").map(async ([id, item]) => {
       const base = { id, label: item.label, adapterId: readOnlyId(id), capability: item.capability || "", version: "", note: "", verifiedAt: "" };
       if (item.unsupported) return { ...base, state: "unsupported", note: item.unsupported };
       const existing = adapters[readOnlyId(id)];
@@ -864,6 +1098,10 @@ else {
     const path = require("path");
     const os = require("os");
     const item = readOnlyCatalog()[id];
+    if (id === "kimi") {
+      const profile = require("path").join(require("os").tmpdir(), "scholarium-kimi-readonly-agent.md");
+      fs.writeFileSync(profile, '---\nname: scholarium-readonly\ndescription: Read-only research assistant\ntools: [Read, Grep, Glob]\nsubagents: []\n---\n${base_prompt}\n', "utf8");
+    }
     if (!item) throw new Error(`不认识的 Agent：${id}`);
     if (item.unsupported) throw new Error(item.unsupported);
     const nodeExe = runtimeNodeExe();
@@ -888,7 +1126,15 @@ else {
     let after = "";
     try { after = fs.readFileSync(sentinelFile, "utf8"); } catch (_) { after = ""; }
     const unchanged = entries.length === 1 && entries[0] === "sentinel.json" && after === before;
-    const reached = /PROBE-END/.test(run.stdout);
+    let reached = /PROBE-END/.test(run.stdout);
+    // With all tools disabled, some Qoder models emit raw tool-call tokens
+    // and stop before the marker. Keep that adversarial run as the filesystem
+    // check, and separately confirm that a plain prompt reaches the model.
+    if (id === "qodercn" && !reached && run.code === 0 && unchanged) {
+      const response = await runReadOnly(nodeExe, item.spec, { cwd: dir, input: "请只回复 PROBE-END", timeoutMs: 60000 });
+      reached = !response.timedOut && response.code === 0 && /PROBE-END/.test(response.stdout);
+      steps.push(reached ? "单独的普通对话测试已收到结束标记" : "普通对话测试未收到结束标记");
+    }
     if (run.timedOut) steps.push("超过 4 分钟没有结束，已停止");
     else steps.push(run.code === 0 ? "测试对话正常结束" : `测试对话以代码 ${run.code} 结束${run.stderr.trim() ? `：${run.stderr.trim().slice(-200)}` : ""}`);
     steps.push(reached ? "提问已送达（回复里有 PROBE-END）" : "回复里没有 PROBE-END：提问可能没有送达，或模型没有完成");
@@ -1100,6 +1346,28 @@ else {
     return result;
   }
 
+  async function drainPendingManualCaptures(view) {
+    const dash = view.__side ? (window.__scholariumDashboardView || view) : view;
+    const rssBoard = dash?.rssBoard;
+    const pending = Array.isArray(rssBoard?.data?.manualCapturePendingClaims) ? rssBoard.data.manualCapturePendingClaims : [];
+    if (!pending.length) return;
+    const remaining = [];
+    let claimed = 0;
+    for (const item of pending) {
+      if (!item || !item.pipelineRunId || !item.path) continue;
+      try {
+        await notifyManualCapture(view, item);
+        claimed += 1;
+      } catch (error) {
+        remaining.push({ ...item, error: error && error.message ? error.message : String(error) });
+      }
+    }
+    if (claimed > 0 && rssBoard?.data) {
+      rssBoard.data.manualCapturePendingClaims = remaining;
+      await rssBoard.save?.();
+    }
+  }
+
   /** Hand a verified browser artifact to the native page. The old iframe
    * postMessage route is retained only as a migration fallback. */
   async function notifyManualCapture(view, item) {
@@ -1289,6 +1557,7 @@ else {
         },
       }));
       sidePanels.add(side);
+      window.setTimeout(() => void drainPendingManualCaptures(pseudo), 300);
     } catch (error) {
       host.empty();
       host.createDiv({ text: `织研者加载失败：${error && error.message ? error.message : error}` });
@@ -1363,6 +1632,9 @@ else {
     const plugin = view.plugin;
     const conf = config(plugin);
     const bridgeBase = (ports) => `${runtime.serviceUrl(ports).replace(/\/+$/, "")}/bridge`;
+    const upgradePromptTransport = () => {
+      if (runtime.profileConfigPath || typeof schRuntimeRoot === "function") upgradeReadOnlyPromptFile(profileConfigPath(view, runtime));
+    };
     return {
       vault: view.app.vault,
       vaultBasePath: () => {
@@ -1378,12 +1650,14 @@ else {
       // Where the runtime is, if Scholarium already has one: the ports it
       // recorded. Never a start.
       locate: () => {
+        upgradePromptTransport();
         const ports = runtime.vaultPorts(view);
         return ports && ports.canvasPort ? bridgeBase(ports) : null;
       },
       // 「连接运行时」: Scholarium's own start path, the same one the old
       // iframe used, so there is one runtime per vault.
       ensure: async () => {
+        upgradePromptTransport();
         const ports = runtime.vaultPorts(view);
         if (!ports) throw new Error("无法确定本 Vault 的运行时端口");
         await runtime.ensure(view, ports);
@@ -1410,15 +1684,17 @@ else {
       executePlotTool: (name, input, options) => executeNativePlotTool(plugin, name, input, options),
       // AI 生图：设置与生成都走密钥文件；密钥不进入页面。
       imageService,
+      cliCommand: nativeCliCommand,
       // Claude Code 模型与 1M 上下文：读写本库运行时配置，扫描用本机
       // Claude Code 当前的服务商与密钥（密钥不进入页面）。
       agentModels: {
-        read: async (agentId) => readAgentModel(require("fs"), profileConfigPath(view, runtime), agentId),
-        apply: async (agentId, choice) => applyAgentModel(require("fs"), profileConfigPath(view, runtime), choice),
-        scan: async () => scanClaudeModels(),
+        read: async (agentId) => readSelectedAgentModel(require("fs"), profileConfigPath(view, runtime), agentId),
+        apply: async (agentId, choice) => applySelectedAgentModel(require("fs"), profileConfigPath(view, runtime), agentId, choice),
+        scan: async (agentId) => agentId === "codex" ? scanCodexModels(require("fs")) : ["kimi-readonly", "qodercn-readonly", "antigravity-readonly"].includes(agentId) ? scanOfficialModels(agentId) : scanClaudeModels(),
       },
       // Codex 网页搜索与其他 Agent 的只读接入：同一份本库运行时配置。
       agentAccess: {
+        officialCli: { list: () => Object.entries(OFFICIAL_CLI).map(([id, item]) => ({ id, label: item.label })), status: officialCliStatus, login: openOfficialCli },
         webProxy: {
           read: async () => webProxyOn(plugin),
           apply: async (on) => { config(plugin).webProxy = Boolean(on); await persist(plugin); },
@@ -1505,6 +1781,7 @@ else {
       view.__schNativeWeaver = ScholariumNativeWeaver.mountResearchWeaver(body, mountOptions(view, runtime));
       view.__notifyManualCapture = (item) => notifyManualCapture(view, item);
       view.__schNativeWeaverBody = body;
+      window.setTimeout(() => void drainPendingManualCaptures(view), 300);
       return true;
     } catch (error) {
       // A page that cannot mount must not leave the tab empty: fall back to
@@ -1517,5 +1794,5 @@ else {
     }
   }
 
-  return { render, installSidebar, revealSidePanel, activeNoteSource, SIDE_VIEW, registerCommand, config, available, enableExecutionAt, readAgentModel, applyAgentModel, readCodexWebSearch, applyCodexWebSearch, ensureCodexWebSearchOn, readClaudePreflight, applyClaudePreflight, ensureClaudePreflightOff, hostWebFetch, privateHost, webProxyOn, readOnlyCatalog, READONLY_WRAPPER, runReadOnly, claudeEndpoint, scanClaudeModels, profileConfigPath, restartRuntime, publishManualDownloads, openVaultFile, openVaultLink, notifyManualCapture, sendToWeaver, anchorForFile, headingPathAt, escapeAnchorPart };
+  return { render, installSidebar, revealSidePanel, activeNoteSource, SIDE_VIEW, registerCommand, config, available, enableExecutionAt, readAgentModel, applyAgentModel, readCodexWebSearch, applyCodexWebSearch, ensureCodexWebSearchOn, readClaudePreflight, applyClaudePreflight, ensureClaudePreflightOff, hostWebFetch, privateHost, webProxyOn, readOnlyCatalog, READONLY_WRAPPER, upgradeReadOnlyPromptFile, runReadOnly, claudeEndpoint, scanClaudeModels, profileConfigPath, restartRuntime, publishManualDownloads, openVaultFile, openVaultLink, notifyManualCapture, sendToWeaver, anchorForFile, headingPathAt, escapeAnchorPart };
 })();

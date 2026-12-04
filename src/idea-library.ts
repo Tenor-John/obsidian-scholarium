@@ -1,21 +1,27 @@
 // idea-library.ts — Notebook → Ideas (NEW module, Scholarium redesign M5)
 // Capture-from-chat wizard + library + detail. Persists each idea as a markdown
-// file under <experimentsFolder>/_ideas/IDEA-<n>.md (front-matter + a cleaned
-// note + the original markdown source preserved verbatim).
+// file under Research/Ideas, with legacy notes still readable in place.
 
-import { App, Modal, Notice, TFile, TFolder, normalizePath, Component, MarkdownRenderer } from 'obsidian';
+import { App, Modal, Notice, TFile, TFolder, normalizePath, Component, MarkdownRenderer, parseYaml, stringifyYaml } from 'obsidian';
 import ChemELNPlugin from './main';
 import { PROVIDER_CONFIG } from './settings';
 import type { AIProvider } from './settings';
 import { iconSvg } from './icons';
 import { card as uiCard, sectionHeader, pill, button as uiButton, input as uiInput, segmented, empty as emptyState, type PillTone } from './components/ui';
 import { requestUrlWithTimeout, safeParseJson } from './utils/network';
+import {
+    buildVaultIdeaIndex, neighbors as relationNeighbors, parseRelated, emitRelatedLines,
+    writeRelationToNote,
+    type ConfirmedRelation, type DismissedRelation, type IdeaIndex, type NeighborView, type RelationType,
+} from './idea-relations';
+import { RelationReviewModal } from './idea-relation-modal';
 
 export type IdeaSource = 'claude' | 'gpt' | 'paper' | 'manual';
 export type IdeaStatus = 'draft' | 'refined' | 'integrated';
 
 export interface Idea {
-    id: string;            // 'IDEA-0042'
+    id: string;
+    path?: string;
     title: string;
     source: IdeaSource;
     date: string;          // YYYY-MM-DD
@@ -25,6 +31,12 @@ export interface Idea {
     relatedExp: string[];
     relatedNotes: string[];
     relatedChapter?: string;
+    /** 想法网络（idea-relations-1）：已确认的类型化关系，以 Markdown 为准。 */
+    related?: ConfirmedRelation[];
+    /** 「忽略」记录：否决过的候选不再重复出现。 */
+    relatedDismissed?: DismissedRelation[];
+    /** frontmatter 的 uid（UUIDv7）；旧笔记可能缺失，缺失时以路径为键。 */
+    uid?: string;
     pinned: boolean;
     raw: string;
 }
@@ -86,6 +98,10 @@ export class IdeaLibrary {
     private get lang(): 'zh' | 'en' { return this.plugin.settings.language; }
 
     folderPath(): string {
+        return 'Research/Ideas';
+    }
+
+    private legacyFolderPath(): string {
         const base = this.plugin.settings.experimentsFolder || 'Experiments';
         return normalizePath(`${base}/_ideas`);
     }
@@ -98,37 +114,29 @@ export class IdeaLibrary {
     }
 
     async load(): Promise<void> {
-        this.ideas = [];
-        const folder = this.app.vault.getAbstractFileByPath(this.folderPath());
-        if (!(folder instanceof TFolder)) return;
-        for (const child of folder.children) {
-            if (child instanceof TFile && child.extension === 'md') {
+        const ideas: Idea[] = [];
+        for (const path of [this.folderPath(), this.legacyFolderPath()]) {
+            const folder = this.app.vault.getAbstractFileByPath(path);
+            if (!(folder instanceof TFolder)) continue;
+            for (const child of folder.children) {
+                if (!(child instanceof TFile) || child.extension !== 'md') continue;
                 try {
                     const content = await this.app.vault.read(child);
                     const idea = this.parseIdea(content, child.basename);
-                    if (idea) this.ideas.push(idea);
+                    if (idea) ideas.push({ ...idea, path: child.path });
                 } catch (error) { console.warn('[Scholarium] Unable to read idea file:', child.path, error); }
             }
         }
-        this.ideas.sort((a, b) => (b.date).localeCompare(a.date));
+        this.ideas = ideas.sort((a, b) => b.date.localeCompare(a.date));
     }
 
     private parseIdea(content: string, basename: string): Idea | null {
-        const m = content.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+        const m = content.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/);
         const fmText = m ? m[1]! : '';
         const body = m ? m[2]! : content;
-        const fm: Record<string, string> = {};
-        for (const line of fmText.split('\n')) {
-            const idx = line.indexOf(':');
-            if (idx === -1) continue;
-            fm[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-        }
-        const parseArr = (v: string | undefined): string[] => {
-            if (!v) return [];
-            const inner = v.replace(/^\[/, '').replace(/\]$/, '').trim();
-            if (!inner) return [];
-            return inner.split(',').map(s => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
-        };
+        const fm = parseYaml(fmText) || {};
+        if (fm.type !== 'idea' && fm.type !== 'research-idea') return null;
+        const parseArr = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
         const markedExcerpt = this.betweenMarkers(body, REFINED_START, REFINED_END);
         const markedRaw = this.betweenMarkers(body, RAW_START, RAW_END);
         let excerpt = markedExcerpt?.trim() ?? body.trim();
@@ -140,49 +148,92 @@ export class IdeaLibrary {
                 raw = dm[1] ?? '';
             }
         }
-        const unquote = (s: string | undefined) => (s ?? '').replace(/^["']|["']$/g, '');
+        const source: IdeaSource = Object.prototype.hasOwnProperty.call(SOURCE_META, fm.source) ? fm.source : 'manual';
+        const stage = fm.library_status || fm.status;
+        const status: IdeaStatus = Object.prototype.hasOwnProperty.call(STATUS_META, stage) ? stage : 'draft';
+        const rels = parseRelated(fm as Record<string, unknown>);
         return {
-            id: unquote(fm.id) || basename,
-            title: unquote(fm.title) || (this.lang === 'zh' ? '未命名想法' : 'Untitled idea'),
-            source: (unquote(fm.source) as IdeaSource) || 'manual',
-            date: unquote(fm.date) || new Date().toISOString().split('T')[0]!,
-            status: (unquote(fm.status) as IdeaStatus) || 'draft',
+            id: String(fm.display_id || fm.id || basename.match(/^IDEA-\d+/i)?.[0] || basename),
+            uid: fm.uid ? String(fm.uid) : undefined,
+            title: String(fm.title || /^#\s+(.+)$/m.exec(body)?.[1] || basename),
+            source,
+            date: String(fm.date || fm.created_at || '').slice(0, 10),
+            status,
             excerpt,
             tags: parseArr(fm.tags),
             relatedExp: parseArr(fm.relatedExp),
             relatedNotes: parseArr(fm.relatedNotes),
-            relatedChapter: unquote(fm.relatedChapter) || undefined,
-            pinned: unquote(fm.pinned) === 'true',
+            relatedChapter: fm.relatedChapter ? String(fm.relatedChapter) : undefined,
+            related: rels.confirmed,
+            relatedDismissed: rels.dismissed,
+            pinned: fm.pinned === true,
             raw,
         };
     }
 
-    private serialize(idea: Idea): string {
-        const arr = (a: string[]) => `[${a.map(x => x.replace(/[[\],]/g, '')).join(', ')}]`;
-        const fm = [
-            '---',
-            'type: idea',
-            `id: ${idea.id}`,
-            `title: ${JSON.stringify(idea.title)}`,
-            `source: ${idea.source}`,
-            `date: ${idea.date}`,
-            `status: ${idea.status}`,
-            `tags: ${arr(idea.tags)}`,
-            `relatedExp: ${arr(idea.relatedExp)}`,
-            `relatedNotes: ${arr(idea.relatedNotes)}`,
-            `relatedChapter: ${idea.relatedChapter ? JSON.stringify(idea.relatedChapter) : '""'}`,
-            `pinned: ${idea.pinned}`,
-            '---',
+    private serialize(idea: Idea, existing = ''): string {
+        const original = existing.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/);
+        const now = new Date().toISOString();
+        const timestamp = Date.now().toString(16).padStart(12, '0');
+        const random = crypto.randomUUID();
+        const base = existing
+            ? (parseYaml(original?.[1] || '') || {})
+            : {
+                uid: timestamp.slice(0, 8) + '-' + timestamp.slice(8) + '-7' + random.slice(15),
+                display_id: idea.id,
+                schema_version: 1,
+                type: 'idea',
+                created_at: now,
+                created_by: 'user',
+                status: 'exploring',
+                summary: idea.excerpt.replace(/\s+/g, ' ').slice(0, 280),
+            };
+        const fm = {
+            ...base,
+            title: idea.title,
+            source: idea.source,
+            date: idea.date,
+            library_status: idea.status,
+            tags: idea.tags,
+            relatedExp: idea.relatedExp,
+            relatedNotes: idea.relatedNotes,
+            relatedChapter: idea.relatedChapter || '',
+            pinned: idea.pinned,
+            updated_at: now,
+        };
+        // related / related_dismissed 不得交给 stringifyYaml：它会把对象数组
+        // 写成多行 YAML 对象，Bridge 解析器只读回第一行（丢 relation/note）。
+        // 从 fm 中剔除后按单行 JSON 对象项手动发射——这是 Bridge 与
+        // parseYaml 双方都能完整往返的唯一写法。
+        const rels = parseRelated(fm as Record<string, unknown>);
+        delete (fm as Record<string, unknown>).related;
+        delete (fm as Record<string, unknown>).related_dismissed;
+        const fmText = stringifyYaml(fm).trimEnd();
+        const relLines = [
+            ...(rels.confirmed.length ? emitRelatedLines('related', rels.confirmed) : []),
+            ...(rels.dismissed.length ? emitRelatedLines('related_dismissed', rels.dismissed) : []),
+        ];
+        const frontmatter = ['---', fmText, ...relLines, '---', ''].join('\n');
+        const prior = existing && this.parseIdea(existing, idea.id);
+        if (original && prior && prior.excerpt === idea.excerpt && prior.raw === idea.raw) {
+            return frontmatter + original[2];
+        }
+        const oldBody = original?.[2];
+        if (oldBody && this.betweenMarkers(oldBody, REFINED_START, REFINED_END) !== null) {
+            const start = oldBody.indexOf(REFINED_START) + REFINED_START.length;
+            const end = oldBody.indexOf(REFINED_END, start);
+            return frontmatter + oldBody.slice(0, start) + '\n' + idea.excerpt.trim() + '\n' + oldBody.slice(end);
+        }
+        return frontmatter + [
             '',
             '## 整理稿',
             '',
             REFINED_START,
             idea.excerpt.trim(),
             REFINED_END,
+            ...(idea.raw ? ['', '<details>', '<summary>原始内容</summary>', '', RAW_START, idea.raw, RAW_END, '', '</details>'] : []),
             '',
-            '',
-        ];
-        return fm.join('\n');
+        ].join('\n');
     }
 
     private betweenMarkers(text: string, start: string, end: string): string | null {
@@ -205,27 +256,33 @@ export class IdeaLibrary {
             const n = parseInt(i.id.replace(/[^0-9]/g, ''), 10);
             if (!isNaN(n) && n > max) max = n;
         }
-        return `IDEA-${String(max + 1).padStart(4, '0')}`;
+        return `IDEA-${String(max + 1).padStart(3, '0')}`;
     }
 
     async saveIdea(idea: Idea): Promise<void> {
-        await this.ensureFolder();
-        const path = normalizePath(`${this.folderPath()}/${idea.id}.md`);
-        const existing = this.app.vault.getAbstractFileByPath(path);
-        const data = this.serialize(idea);
-        if (existing instanceof TFile) await this.app.vault.modify(existing, data);
-        else await this.app.vault.create(path, data);
+        if (idea.path) {
+            const existing = this.app.vault.getAbstractFileByPath(idea.path);
+            if (!(existing instanceof TFile)) throw new Error('找不到原始想法文件：' + idea.path);
+            await this.app.vault.process(existing, content => this.serialize(idea, content));
+        } else {
+            await this.ensureFolder();
+            await this.load();
+            idea.id = this.nextId();
+            const path = normalizePath(`${this.folderPath()}/${idea.id}.md`);
+            await this.app.vault.create(path, this.serialize(idea));
+            idea.path = path;
+        }
         // refresh in-memory list
-        const i = this.ideas.findIndex(x => x.id === idea.id);
+        const i = this.ideas.findIndex(x => x.path === idea.path);
         if (i >= 0) this.ideas[i] = idea; else this.ideas.unshift(idea);
     }
 
     async deleteIdea(idea: Idea): Promise<void> {
-        const path = normalizePath(`${this.folderPath()}/${idea.id}.md`);
-        const f = this.app.vault.getAbstractFileByPath(path);
+        if (!idea.path) return;
+        const f = this.app.vault.getAbstractFileByPath(idea.path);
         if (f instanceof TFile) await this.app.fileManager.trashFile(f);
-        this.ideas = this.ideas.filter(x => x.id !== idea.id);
-        if (this.selected?.id === idea.id) this.selected = null;
+        this.ideas = this.ideas.filter(x => x.path !== idea.path);
+        if (this.selected?.path === idea.path) this.selected = null;
     }
 
     // ─── promote to experiment: create a new md from the experiment template ───
@@ -459,9 +516,9 @@ ${idea.tags.length ? '\n标签：' + idea.tags.join('、') + '\n' : ''}`;
     }
 
     private renderCard(grid: HTMLElement, idea: Idea): void {
-        const active = this.selected?.id === idea.id;
+        const active = this.selected?.path === idea.path;
         const sourceAccent = SOURCE_ACCENT[idea.source];
-        const c = uiCard(grid, { cls: `idea-card idea-source-${idea.source}${active ? ' is-selected' : ''}`, onClick: () => { if (this.selected?.id === idea.id) { this.selected = null; } else { this.selected = idea; this.editing = false; } this.rerender(); }, style: { borderLeft: `3px solid ${sourceAccent}`, position: 'relative', padding: '0' } });
+        const c = uiCard(grid, { cls: `idea-card idea-source-${idea.source}${active ? ' is-selected' : ''}`, onClick: () => { if (this.selected?.path === idea.path) { this.selected = null; } else { this.selected = idea; this.editing = false; } this.rerender(); }, style: { borderLeft: `3px solid ${sourceAccent}`, position: 'relative', padding: '0' } });
         if (active) c.setCssStyles({ boxShadow: `0 0 0 1px ${sourceAccent}` });
         const zh = this.lang === 'zh';
         const head = c.createDiv({ cls: 'idea-card-head' });
@@ -605,6 +662,10 @@ ${idea.tags.length ? '\n标签：' + idea.tags.join('、') + '\n' : ''}`;
             }
         }
 
+        // 关系网络（想法网络首版）：已确认的类型化关系 + 反向邻居 + 确认入口。
+        // 旧 relatedExp 反链也在此分层展示，未整理的旧笔记同样参与浏览。
+        this.renderRelationSection(c, idea);
+
         // raw source — rendered preview, collapsible
         if (idea.raw) {
             const det = c.createEl('details');
@@ -626,6 +687,117 @@ ${idea.tags.length ? '\n标签：' + idea.tags.join('、') + '\n' : ''}`;
         uiButton(acts, { text: idea.pinned ? (zh ? '取消置顶' : 'Unpin') : (zh ? '置顶' : 'Pin'), iconName: 'pin', variant: 'soft', onClick: async () => { idea.pinned = !idea.pinned; await this.saveIdea(idea); this.rerender(); } });
         uiButton(acts, { text: zh ? '升级为实验' : 'To experiment', iconName: 'arrowRight', variant: 'accent', onClick: () => this.promoteToExperiment(idea) });
         uiButton(acts, { text: zh ? '删除' : 'Delete', iconName: 'close', variant: 'danger', onClick: async () => { await this.deleteIdea(idea); this.rerender(); } });
+    }
+
+    // ─── 关系网络（idea-relations-1，首版） ───
+
+    /** 详情页的"关系网络"区段。索引异步构建（cachedRead，~30 篇笔记量级）。 */
+    private renderRelationSection(host: HTMLElement, idea: Idea): void {
+        const zh = this.lang === 'zh';
+        const section = host.createDiv();
+        section.addClass('sch-static-style-34');
+        const lbl = section.createDiv({ text: zh ? '关系网络' : 'Relation network' });
+        lbl.addClass('sch-static-style-35');
+        const body = section.createDiv();
+        const loading = body.createDiv({ text: zh ? '正在读取关系…' : 'Loading relations…' });
+        loading.setCssStyles({ color: 'var(--sch-mute)', fontSize: '12px' });
+        void (async () => {
+            try {
+                const index = await buildVaultIdeaIndex(this.app, this.legacyFolderPath());
+                const key = idea.uid || idea.path || '';
+                const view = relationNeighbors(index, key);
+                body.empty();
+                this.renderRelationRows(body, idea, index, view);
+            } catch (e) {
+                body.empty();
+                body.createDiv({ text: (zh ? '关系索引构建失败：' : 'Relation index failed: ') + (e as Error).message })
+                    .setCssStyles({ color: 'var(--sch-coral-fg)', fontSize: '12px' });
+            }
+        })();
+    }
+
+    private renderRelationRows(body: HTMLElement, idea: Idea, index: IdeaIndex, view: NeighborView | null): void {
+        const zh = this.lang === 'zh';
+        const out = view?.confirmedOut ?? [];
+        const inn = view?.confirmedIn ?? [];
+        const untyped = view?.untyped ?? [];
+        const broken = view?.broken ?? [];
+        const candidates = (view?.candidates ?? []).filter((cand) => cand.direction === 'out');
+
+        const openTarget = (key: string | null): void => {
+            const node = index.nodes.find((n) => n.key === key);
+            if (!node) return;
+            const f = this.app.vault.getAbstractFileByPath(node.path);
+            if (f instanceof TFile) void this.app.workspace.getLeaf('tab').openFile(f);
+        };
+
+        if (!out.length && !inn.length && !untyped.length && !broken.length) {
+            const hint = body.createDiv({
+                text: zh ? '还没有已确认的关系。用「关系确认」把正文里的线索变成可回看的连接。' : 'No confirmed relations yet. Use "Review relations" to turn mentions into durable links.',
+            });
+            hint.setCssStyles({ color: 'var(--sch-mute)', fontSize: '12px', margin: '4px 0' });
+        }
+
+        const edgeRow = (label: string, tone: PillTone, displayId: string, title: string, key: string | null, sub: string): void => {
+            const row = body.createDiv();
+            row.setCssStyles({ display: 'flex', alignItems: 'baseline', gap: '8px', margin: '4px 0', flexWrap: 'wrap' });
+            pill(row, label, tone);
+            const link = row.createEl('a', { text: title ? `${displayId} · ${title}` : displayId });
+            link.setCssStyles({ fontSize: '12.5px', cursor: 'pointer' });
+            if (key) link.addEventListener('click', (evt) => { evt.stopPropagation(); openTarget(key); });
+            if (sub) {
+                const why = body.createDiv({ text: sub });
+                why.setCssStyles({ color: 'var(--sch-mute)', fontSize: '11.5px', margin: '0 0 4px 4px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' });
+            }
+        };
+
+        for (const e of out) edgeRow(e.label, 'accent', e.displayId, e.title, e.key, e.note ? (zh ? '理由：' : 'Reason: ') + e.note : '');
+        for (const e of inn) edgeRow('← ' + e.label, 'iris', e.displayId, e.title, e.key, e.note ? (zh ? '对方理由：' : 'Their reason: ') + e.note : '');
+        for (const e of untyped) edgeRow(zh ? '旧关联' : 'legacy link', 'mute', e.displayId, e.title, e.key, '');
+        for (const e of broken) edgeRow(zh ? '断链' : 'broken', 'coral', e.displayId === '?' ? (e.key || '?') : e.displayId, '', null,
+            (zh ? '目标已不存在；原始关系保留在 frontmatter 中供修正。' : 'Target no longer exists; the original relation is kept in frontmatter for repair.') + (e.note ? ' ' + e.note : ''));
+
+        const btnRow = body.createDiv();
+        btnRow.setCssStyles({ marginTop: '8px', display: 'flex', gap: '8px' });
+        uiButton(btnRow, {
+            text: zh ? `关系确认${candidates.length ? `（${candidates.length}）` : ''}` : `Review relations${candidates.length ? ` (${candidates.length})` : ''}`,
+            iconName: 'sparkle', variant: 'soft',
+            onClick: () => void this.openRelationReview(idea, index),
+        });
+    }
+
+    /** 打开关系确认面板；确认/忽略写回发起笔记后刷新想法列表与详情。 */
+    private async openRelationReview(idea: Idea, index?: IdeaIndex): Promise<void> {
+        const zh = this.lang === 'zh';
+        if (!idea.path) { new Notice(zh ? '请先保存想法再确认关系' : 'Save the idea before reviewing relations'); return; }
+        try {
+            const idx = index ?? await buildVaultIdeaIndex(this.app, this.legacyFolderPath());
+            const key = idea.uid || idea.path;
+            const candidates = idx.edges.candidates.filter((cand) => cand.source === key);
+            const write = async (rel: { target_uid: string; relation: RelationType; note?: string; evidence?: string; dismiss?: boolean }): Promise<void> => {
+                const file = this.app.vault.getAbstractFileByPath(idea.path!);
+                if (!(file instanceof TFile)) throw new Error('找不到想法文件：' + idea.path);
+                const expected = await this.app.vault.read(file); // 内容守卫：确认期间被改则拒绝覆盖
+                await writeRelationToNote(this.app, file, rel, { expectedContent: expected });
+                await this.load();
+                this.rerender();
+            };
+            new RelationReviewModal(this.app, {
+                sourceLabel: idea.id,
+                candidates,
+                zh,
+                onConfirm: async (cand, relation, note) => {
+                    if (!cand.targetUid) throw new Error('候选缺少目标 uid');
+                    await write({ target_uid: cand.targetUid, relation, note, evidence: cand.evidence });
+                },
+                onDismiss: async (cand) => {
+                    if (!cand.targetUid) throw new Error('候选缺少目标 uid');
+                    await write({ target_uid: cand.targetUid, relation: cand.relation, dismiss: true });
+                },
+            }).open();
+        } catch (e) {
+            new Notice((zh ? '关系确认面板打开失败：' : 'Failed to open relation review: ') + (e as Error).message);
+        }
     }
 
     private renderEditForm(c: HTMLElement, idea: Idea): void {

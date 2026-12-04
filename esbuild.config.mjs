@@ -44,6 +44,7 @@ const common = {
 		// module. No additional release assets or runtime style requests are needed.
 		".css": "text",
 		".less": "text",
+		".py": "text",
 	},
 	alias: {
 		// The full paper package includes PaperScript's runtime compiler. Ketcher

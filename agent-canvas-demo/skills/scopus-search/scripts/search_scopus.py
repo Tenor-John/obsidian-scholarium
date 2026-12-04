@@ -10,6 +10,11 @@ from urllib.error import HTTPError, URLError
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+_SHARED_DIR = Path(__file__).resolve().parents[2] / "_shared"
+if str(_SHARED_DIR) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DIR))
+import retrieval_reliability as rr
+
 API = "https://api.elsevier.com/content/search/scopus"
 
 def load_api_key(root):
@@ -61,38 +66,29 @@ def sanitize_for_scopus(query):
     cleaned = query.strip().replace('"', "")
     return f"TITLE-ABS-KEY({cleaned})"
 
-def fetch(query, api_key, count=20, attempts=2, timeout=30, delay=2.0):
+def fetch(query, api_key, count=20, attempts=2, timeout=30, delay=2.0, call_log=None):
     params = {"query": query, "count": str(count)}
-    last_error = None
-    for attempt in range(attempts):
-        headers = {"User-Agent": "Scholarium/0.1 (mailto:research-weaver@localhost) scopus-search", "Accept": "application/json"}
-        if api_key:
-            headers["X-ELS-APIKey"] = api_key
-        req = Request(f"{API}?{urlencode(params)}", headers=headers)
-        try:
-            opener = build_opener(ProxyHandler({}))
-            with opener.open(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8")), None
-        except HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", errors="ignore")[:500]
-            except Exception:
-                pass
-            hint = ""
-            if e.code in (401, 403):
-                hint = " (401/403 from Scopus very often means: valid key, but this network is outside your institution's registered IP range - see SKILL.md)"
-            last_error = f"HTTP {e.code} from Scopus: {body or e.reason}{hint}"
-            if e.code == 429 and attempt + 1 < attempts:
-                time.sleep(delay * 2)
-                continue
-        except URLError as e:
-            last_error = f"could not reach Scopus: {e.reason}"
-        except Exception as e:
-            last_error = f"unexpected error calling Scopus: {e}"
-        if attempt + 1 < attempts:
-            time.sleep(delay)
-    return None, last_error
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["X-ELS-APIKey"] = api_key
+    payload, tel = rr.reliable_request(
+        "scopus",
+        f"{API}?{urlencode(params)}",
+        headers=headers,
+        executed_query=query,
+        has_key=bool(api_key),
+        expect_format="json",
+        max_attempts=attempts,
+        timeout=float(timeout),
+        base_delay=delay,
+        extra_secrets=[api_key] if api_key else None,
+        page_info={"count": count},
+    )
+    if call_log is not None:
+        call_log.append(tel)
+    if tel.get("status") in rr.ALL_FAILURE_STATUSES:
+        return None, f"[{tel.get('status')}] {tel.get('error_message')}"
+    return (payload if isinstance(payload, dict) else None), None
 
 def year_from_cover_date(cover_date):
     match = re.search(r"^\d{4}", cover_date or "")
@@ -129,17 +125,19 @@ def main():
     if not query:
         print(json.dumps({"error": "query required"}, ensure_ascii=False)); return 2
     api_key = load_api_key(root)
-    sanitized = sanitize_for_scopus(query)
+    sanitized = sanitize_for_scopus(rr.safe_load_input_text(query))
+    provider_calls = []
 
-    payload, error = fetch(sanitized, api_key)
+    payload, error = fetch(sanitized, api_key, call_log=provider_calls)
     if error:
+        fail_status = provider_calls[-1].get("status") if provider_calls else rr.STATUS_PROVIDER_UNAVAILABLE
         if not api_key:
             error += " — no Scopus API key configured; register one at dev.elsevier.com and save it to Scholarium/secrets/scopus-api-key.txt."
         print(json.dumps({
-            "provider": "Scopus", "skill": "scopus-search", "query": query,
+            "provider": "Scopus", "skill": "scopus-search", "status": fail_status, "executor_completed": False, "query": query,
             "query_sent_to_scopus": sanitized, "api_key_used": bool(api_key),
             "run_at": datetime.now(timezone.utc).isoformat(), "result_count_reported": None,
-            "records": [], "error": error,
+            "records": [], "provider_calls": provider_calls, "error": error,
             "limitations": ["Scopus request failed after retry; see error field", "no records retrieved this run"]
         }, ensure_ascii=False, indent=2))
         return 0
@@ -147,11 +145,15 @@ def main():
     results = payload.get("search-results", {})
     entries = [e for e in results.get("entry", []) if "dc:title" in e]  # entries with only an error field lack dc:title
     records = [normalize(e) for e in entries]
+    ok_status = rr.STATUS_SUCCESS if records else rr.STATUS_SUCCESS_EMPTY
+    if provider_calls:
+        provider_calls[-1]["returned_count"] = len(records)
+        provider_calls[-1]["status"] = ok_status
     print(json.dumps({
-        "provider": "Scopus", "skill": "scopus-search", "query": query,
+        "provider": "Scopus", "skill": "scopus-search", "status": ok_status, "executor_completed": True, "query": query,
         "query_sent_to_scopus": sanitized, "api_key_used": bool(api_key),
         "run_at": datetime.now(timezone.utc).isoformat(),
-        "result_count_reported": results.get("opensearch:totalResults"), "records": records,
+        "result_count_reported": results.get("opensearch:totalResults"), "provider_calls": provider_calls, "records": records,
         "limitations": ["metadata search only, no abstracts", "full results typically require an institutional IP range - see SKILL.md"]
     }, ensure_ascii=False, indent=2))
     return 0

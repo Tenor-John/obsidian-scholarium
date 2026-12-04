@@ -66,6 +66,11 @@ try {
     } else if (mode === 'task-landing') {
       // 合法的非下载结局：确认无 OA，报告着陆页 + 原因（LANDING_URL=/REASON=）
       resultText = '确认无开放获取版本。\nLANDING_URL=https://onlinelibrary.wiley.com/doi/10.1002/adfm.fixture\nREASON=Wiley 付费墙，无 OA 版本';
+    } else if (mode === 'task-repository-edit') {
+      const original = fs.readFileSync('source.txt', 'utf8');
+      fs.writeFileSync('output.txt', original, 'utf8');
+      fs.writeFileSync('source.txt', 'updated\n', 'utf8');
+      resultText = 'Updated source.txt and saved its original content in output.txt.';
     } else if (mode === 'task-record-overwrite') {
       const record = path.join(process.cwd(), 'records', 'scholarium', 'EXP-001.md');
       fs.mkdirSync(path.dirname(record), { recursive: true });

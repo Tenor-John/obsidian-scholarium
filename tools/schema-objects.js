@@ -134,7 +134,17 @@ const LIST_KEYS = new Set([
   "hotspots", "key_papers", "gaps",
   "relates_to", "retired_object_uids", "retired_display_ids", "audit_refs",
   "evidence_refs", "source_types",
+  "related", "related_dismissed",
 ]);
+
+/* 想法网络的已确认关系词表（idea-relations-1，首版）。已确认关系写在发起
+   笔记的 related 里（单行 JSON 对象项），反向关系由索引生成，绝不双写。
+   词表仅此一处定义并导出；tools/idea-relations.js 从这里取，禁止两处
+   各自漂移。 */
+const IDEA_RELATIONS = [
+  "applies_to", "supports", "contradicts", "depends_on",
+  "derives_from", "refines", "relates",
+];
 
 /* ------------------------------------------------------------------ */
 /* markdown <-> object                                                 */
@@ -278,6 +288,36 @@ function validateObject(object) {
       add(key + " 必须引用 UUIDv7，不得引用路径或标题");
   for (const key of LIST_KEYS)
     if (object[key] !== undefined && !Array.isArray(object[key])) add(key + " 必须是数组");
+
+  if (object.related !== undefined) {
+    // 想法网络（idea-relations-1）：一条已确认关系必须四要素齐全——指向谁
+    // （UUIDv7 target_uid）、什么关系（封闭词表）、为什么（note 确认理由）、
+    // 凭什么（evidence 出处原文）。缺任何一项的"关系"只是装饰，schema 层
+    // 就该挡住，呼应 evidence 的"无来源不得写入"纪律。
+    for (const rel of Array.isArray(object.related) ? object.related : []) {
+      if (!rel || typeof rel !== "object" || Array.isArray(rel)) { add("related 的每一项必须是对象（单行 JSON 写法）"); continue; }
+      if (!UUID_V7.test(String(rel.target_uid || "")))
+        add("related.target_uid 必须引用 UUIDv7：" + JSON.stringify(rel.target_uid));
+      if (!IDEA_RELATIONS.includes(String(rel.relation || "")))
+        add("related.relation 必须是 " + IDEA_RELATIONS.join(" | ") + "，实际为 " + JSON.stringify(rel.relation));
+      if (!String(rel.note || "").trim()) add("related.note 必填——没有确认理由的关系不入库");
+      if (!String(rel.evidence || "").trim()) add("related.evidence 必填——确认时必须留下出处原文");
+      if (rel.confirmed_at !== undefined && !ISO.test(String(rel.confirmed_at)))
+        add("related.confirmed_at 必须是 ISO8601");
+    }
+  }
+  if (object.related_dismissed !== undefined) {
+    // 「忽略」是确认流程的一部分：记下否决，避免同一候选反复骚扰研究员。
+    for (const d of Array.isArray(object.related_dismissed) ? object.related_dismissed : []) {
+      if (!d || typeof d !== "object" || Array.isArray(d)) { add("related_dismissed 的每一项必须是对象"); continue; }
+      if (!UUID_V7.test(String(d.target_uid || "")))
+        add("related_dismissed.target_uid 必须引用 UUIDv7：" + JSON.stringify(d.target_uid));
+      if (d.relation !== undefined && d.relation !== "" && !IDEA_RELATIONS.includes(String(d.relation)))
+        add("related_dismissed.relation 必须是 " + IDEA_RELATIONS.join(" | ") + " 或留空，实际为 " + JSON.stringify(d.relation));
+      if (d.dismissed_at !== undefined && !ISO.test(String(d.dismissed_at)))
+        add("related_dismissed.dismissed_at 必须是 ISO8601");
+    }
+  }
 
   if (type === "hypothesis") {
     if (object.confidence !== undefined) {
@@ -694,31 +734,53 @@ function unlinkEvidence(hypothesis, evidenceUid) {
 /* ------------------------------------------------------------------ */
 /* vault scan                                                          */
 /* ------------------------------------------------------------------ */
-function readVaultObjects(vault) {
+function readVaultObjects(vault, options = {}) {
   const root = path.join(vault, "Research");
   const found = [];
-  if (!fs.existsSync(root)) return found;
-  const visit = (dir, depth) => {
+  const push = (abs, legacy) => {
+    const { object } = parseObject(fs.readFileSync(abs, "utf8"));
+    if (!object.type) return;
+    // 常规扫描只接受 schema-v1 已注册类型；legacy 目录（想法库旧
+    // 入口）只要带 type 就收下——旧记录可能缺 uid 或带未注册 type，
+    // 索引层负责纳入、校验层负责豁免。
+    if (!legacy && !PREFIX[object.type]) return;
+    found.push({
+      path: path.relative(vault, abs).split(path.sep).join("/"),
+      object,
+      ...(legacy ? { legacy: true } : {}),
+    });
+  };
+  const visit = (dir, depth, legacy) => {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.name.startsWith(".") || e.name === "assets") continue;
       const abs = path.join(dir, e.name);
-      if (e.isDirectory()) { if (depth < 2) visit(abs, depth + 1); continue; }
+      if (e.isDirectory()) { if (depth < 2) visit(abs, depth + 1, legacy); continue; }
       if (!e.name.endsWith(".md")) continue;
-      const { object } = parseObject(fs.readFileSync(abs, "utf8"));
-      if (!object.type || !PREFIX[object.type]) continue;
-      found.push({ path: path.relative(vault, abs).split(path.sep).join("/"), object });
+      push(abs, legacy);
     }
   };
-  visit(root, 0);
+  if (fs.existsSync(root)) visit(root, 0, false);
+  // options.extraDirs：真实想法库的额外入口（如 Experiments/_ideas）。与
+  // src/idea-library.ts 的双目录读取范围保持一致，旧想法不再被漏掉。
+  // 目录必须传 Vault 相对路径；超出 vault 根的路径直接拒绝。
+  for (const extra of options.extraDirs || []) {
+    const rel = String(extra).replace(/\\/g, "/");
+    if (rel.includes("..") || path.isAbsolute(rel)) continue;
+    const abs = path.join(vault, rel);
+    if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) visit(abs, 0, true);
+  }
   return found;
 }
 
-function validateVault(vault) {
-  const objects = readVaultObjects(vault);
+function validateVault(vault, options = {}) {
+  const objects = readVaultObjects(vault, options);
   const byUid = new Map();
   const problems = [];
-  for (const { path: p, object } of objects) {
-    for (const message of validateObject(object)) problems.push({ path: p, message });
+  for (const { path: p, object, legacy } of objects) {
+    // legacy 旧想法记录（extraDirs）豁免逐条 schema 校验——它们可能缺
+    // UUIDv7、schema_version 或带未注册 type，豁免后才不至于让一条旧笔记
+    // 把全库验证染红。但 uid 重复与关系解析仍然检查：断的关系不因旧而可接受。
+    if (!legacy) for (const message of validateObject(object)) problems.push({ path: p, message });
     if (object.uid) {
       if (byUid.has(object.uid)) problems.push({ path: p, message: "uid 与 " + byUid.get(object.uid) + " 重复" });
       else byUid.set(object.uid, p);
@@ -733,6 +795,11 @@ function validateVault(vault) {
         "contradicting_evidence", "tests_hypotheses", "produced_evidence", "projects", "relates_to",
         "evidence_refs"]
         .flatMap((k) => (object[k] || []).map((v) => [k, v])),
+      // 想法网络的已确认关系同样必须解析到活对象；形状错误已由
+      // validateObject 挡住，这里只管"指向谁还在不在"。
+      ...(Array.isArray(object.related) ? object.related : [])
+        .filter((r) => r && typeof r === "object" && r.target_uid)
+        .map((r) => ["related", r.target_uid]),
     ];
     for (const [key, uid] of refs)
       if (!byUid.has(uid)) problems.push({ path: p, message: key + " 指向不存在的 uid：" + uid });
@@ -802,7 +869,7 @@ if (require.main === module) main();
 module.exports = {
   parseObject, serializeObject, validateObject, readVaultObjects, validateVault,
   splitFrontmatter, createObject, applyHypothesisChange, linkEvidence, unlinkEvidence,
-  uuidV7, nextDisplayId, PREFIX, ENUMS,
+  uuidV7, nextDisplayId, PREFIX, ENUMS, IDEA_RELATIONS,
   SUPPORTING_RELATIONS, CONTRADICTING_RELATIONS,
   EVIDENCE_GRADE_ORIGINS, experimentProvenance, isEvidenceGrade,
 };

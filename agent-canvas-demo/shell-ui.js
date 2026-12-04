@@ -686,9 +686,13 @@
   // old request into something executable.
   function displayMessageForChat(message) {
     if (message?.role !== 'agent') return message;
-    const concealed = concealMalformedProtocolBlocks(message?.text);
+    const hasDraftCard = Array.isArray(message.drafts) && message.drafts.length > 0;
+    const displayText = hasDraftCard
+      ? String(message.text || '').replace(/(?:^|\r?\n)[ \t]*\{\s*"items"\s*:\s*\[\s*$/i, '')
+      : message.text;
+    const concealed = concealMalformedProtocolBlocks(displayText);
     const existingFailures = Array.isArray(message.protocolFailures) ? message.protocolFailures : [];
-    if (!concealed.failures.length && !existingFailures.length) return message;
+    if (!concealed.failures.length && !existingFailures.length && displayText === message.text) return message;
     // A newly received message already persists its concealed failure in
     // protocolFailures.  On later renders the historic raw text is inspected
     // again, so concatenate-without-dedup would turn one old safe rejection

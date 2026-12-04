@@ -84,41 +84,30 @@ def load_query(argv):
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+_SHARED_DIR = Path(__file__).resolve().parents[2] / "_shared"
+if str(_SHARED_DIR) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DIR))
+import retrieval_reliability as rr
 
-def fetch_openalex(params, attempts=2, timeout=25, delay=1.5):
-    last_error = None
-    bypass_proxy = False
-    for attempt in range(attempts):
-        request = Request(
-            f"https://api.openalex.org/works?{params}",
-            headers={"User-Agent": "Research-Weaver/0.1 (mailto:research-weaver@localhost) literature-discovery"}
-        )
-        try:
-            opener = build_opener(ProxyHandler({})) if bypass_proxy else build_opener()
-            with opener.open(request, timeout=timeout) as response:
-                return json.loads(response.read().decode("utf-8")), None
-        except HTTPError as error:
-            body = ""
-            try:
-                body = error.read().decode("utf-8", errors="ignore")[:400]
-            except Exception:
-                pass
-            last_error = f"HTTP {error.code} from OpenAlex: {body or error.reason}"
-            # See nature-academic-search's fetch_openalex: a billing-shaped 429
-            # (costUsd/creditsRequired) is not something OpenAlex's real API
-            # returns - it's a local proxy/VPN metering traffic. Bypass once.
-            if not bypass_proxy and ("costUsd" in body or "creditsRequired" in body):
-                bypass_proxy = True
-                continue
-        except URLError as error:
-            last_error = f"could not reach OpenAlex: {error.reason}"
-        except Exception as error:
-            last_error = f"unexpected error calling OpenAlex: {error}"
-        if attempt + 1 < attempts:
-            time.sleep(delay)
-    if bypass_proxy and last_error:
-        last_error += " (already retried bypassing local proxy/VPN settings)"
-    return None, last_error
+
+def fetch_openalex(params, attempts=3, timeout=25, delay=1.5, *, api_key="", call_log=None, executed_query=""):
+    payload, tel = rr.reliable_request(
+        "openalex",
+        f"https://api.openalex.org/works?{params}",
+        executed_query=executed_query,
+        has_key=bool(api_key),
+        expect_format="json",
+        max_attempts=attempts,
+        timeout=float(timeout),
+        base_delay=delay,
+        extra_secrets=[api_key] if api_key else None,
+        page_info={"per_page": 20},
+    )
+    if call_log is not None:
+        call_log.append(tel)
+    if tel.get("status") in rr.ALL_FAILURE_STATUSES:
+        return None, f"[{tel.get('status')}] {tel.get('error_message')}"
+    return (payload if isinstance(payload, dict) else None), None
 
 
 def abstract_from_index(inverted):
@@ -174,14 +163,15 @@ def main() -> int:
         print(json.dumps({"error": "query is required"}, ensure_ascii=False))
         return 2
     api_key = load_api_key(root)
+    provider_calls = []
 
     def run(search_string):
         param_dict = {"search": search_string, "per-page": "20"}
         if api_key:
             param_dict["api_key"] = api_key
-        return fetch_openalex(urlencode(param_dict))
+        return fetch_openalex(urlencode(param_dict), api_key=api_key, call_log=provider_calls, executed_query=search_string)
 
-    sanitized = sanitize_for_openalex(query)
+    sanitized = sanitize_for_openalex(rr.safe_load_input_text(query))
     payload, error = run(sanitized)
     if error:
         fallback = term_bag_for_openalex(query)
@@ -190,28 +180,39 @@ def main() -> int:
             if not retry_error:
                 payload, error = retry_payload, None
     if error:
+        fail_status = provider_calls[-1].get("status") if provider_calls else rr.STATUS_PROVIDER_UNAVAILABLE
         if not api_key:
             error += " — no OpenAlex API key configured; OpenAlex requires one since Feb 2026 and the anonymous demo pool is tiny. Get a free key at openalex.org/settings/api and save it to Scholarium/secrets/openalex-api-key.txt."
         print(json.dumps({
             "provider": "OpenAlex",
+            "status": fail_status,
+            "executor_completed": False,
             "run_at": datetime.now(timezone.utc).isoformat(),
             "query": query,
             "result_count_returned": 0,
             "result_count_reported": None,
             "records": [],
+            "provider_calls": provider_calls,
             "api_key_used": bool(api_key),
             "error": f"OpenAlex search failed after retry: {error}",
             "limitations": ["OpenAlex request failed; see error field", "no records retrieved this run"]
         }, ensure_ascii=False, indent=2))
         return 0
     works = [normalize(work) for work in payload.get("results", [])]
+    ok_status = rr.STATUS_SUCCESS if works else rr.STATUS_SUCCESS_EMPTY
+    if provider_calls:
+        provider_calls[-1]["returned_count"] = len(works)
+        provider_calls[-1]["status"] = ok_status
     result = {
         "provider": "OpenAlex",
+        "status": ok_status,
+        "executor_completed": True,
         "run_at": datetime.now(timezone.utc).isoformat(),
         "query": query,
         "api_key_used": bool(api_key),
         "result_count_returned": len(works),
         "result_count_reported": (payload.get("meta") or {}).get("count"),
+        "provider_calls": provider_calls,
         "records": works,
         "limitations": [
             "Search is a metadata discovery step, not a systematic-database search.",

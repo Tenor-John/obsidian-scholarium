@@ -1,8 +1,7 @@
 "use strict";
 /**
  * Sending must not depend on a successful transcript repaint. These tests run
- * the actual vendored ResearchWeaverView methods, including the real history
- * that previously persisted user turns without an Agent reply.
+ * the actual vendored ResearchWeaverView methods against a synthetic history.
  */
 const fs = require("node:fs");
 const path = require("node:path");
@@ -17,8 +16,11 @@ function nativeModel() {
     "schPlotToolContract",
     `${fs.readFileSync(path.join(ROOT, "tools/native-weaver-plot-tools.js"), "utf8")}\nreturn schNativeWeaverPlotTools;`,
   )(contract);
-  let page = embed.applyPlotToolPatches(fs.readFileSync(path.join(ROOT, "vendor/native-weaver/scholarium-weaver-native.js"), "utf8"));
-  if (typeof embed.applyChatRuntimePatches === "function") page = embed.applyChatRuntimePatches(page);
+  const bundle = fs.readFileSync(path.join(ROOT, "vendor/native-weaver/scholarium-weaver-native.js"), "utf8");
+  const start = bundle.indexOf("var ScholariumNativeWeaver = (() => {");
+  const pageBlock = embed.buildJsBlock({ source: { commit: "test" }, bundle }, "");
+  assert.ok(start >= 0);
+  let page = pageBlock.slice(pageBlock.indexOf("var ScholariumNativeWeaver = (() => {"));
   const anchor = "  return __toCommonJS(scholarium_embed_exports);";
   assert.equal(page.split(anchor).length - 1, 1);
   page = page.replace(anchor, "  globalThis.__nativeChatTest = { ResearchWeaverView, confirmationCards };\n" + anchor);

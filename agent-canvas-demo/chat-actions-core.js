@@ -115,7 +115,9 @@ function concealMalformedProtocolBlocks(text) {
     if (orphanAt >= 0) {
       const payload = output.slice(orphanAt);
       failures.push(malformedProtocolSummary("scholarium-draft", payload));
-      output = output.slice(0, orphanAt).replace(/(?:^|\r?\n)`{1,3}[ \t]*scholarium-draft[ \t]*$/i, "");
+      output = output.slice(0, orphanAt)
+        .replace(/(?:^|\r?\n)[ \t]*\{\s*"items"\s*:\s*\[\s*$/i, "")
+        .replace(/(?:^|\r?\n)`{1,3}[ \t]*scholarium-draft[ \t]*$/i, "");
     }
   }
   return { text: output.replace(/\n{3,}/g, "\n\n").trim(), failures };

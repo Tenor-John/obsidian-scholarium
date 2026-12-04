@@ -88,9 +88,21 @@ var ss = "\u672A\u5206\u7EC4",
           pipelineDownloadBatches: r?.pipelineDownloadBatches || null,
           manualCaptureLastReport: r?.manualCaptureLastReport || null,
           manualCapturePendingClaims: r?.manualCapturePendingClaims || [],
+          literatureSearchHistory: Array.isArray(r?.literatureSearchHistory) ? r.literatureSearchHistory : [],
+          preferredSearchEngine: r?.preferredSearchEngine || "",
+          rssDownloadMode: r?.rssDownloadMode || "batch_auto",
+          rssFetchFilterRules: r?.rssFetchFilterRules || {},
+          dismissedArticleIds: Array.isArray(r?.dismissedArticleIds) ? r.dismissedArticleIds : [],
           downloadTarget: (r == null ? void 0 : r.downloadTarget) || "",
+          literatureSaveFolders: Array.isArray(r?.literatureSaveFolders) ? r.literatureSaveFolders.filter(path => typeof path === "string") : [],
         }, this.manualDownloadQueue = this.data.manualDownloadQueue,
-        this.hubTab = this.data.hubTab || "feed", await this.loadRadarProfile();
+        this.hubTab = this.data.hubTab || "feed";
+        const vRecs = this.data.vaultPdfLibrary && this.data.vaultPdfLibrary.records;
+        if (vRecs && typeof vRecs === "object") {
+          for (const rec of Object.values(vRecs)) {
+            if (rec && typeof rec === "object" && "summary_text" in rec) delete rec.summary_text;
+          }
+        }
       } catch (i) {
         console.error("[RssFeedBoard] \u52A0\u8F7D\u5931\u8D25:", i),
           (this.data = { feeds: [], articles: [] });
@@ -847,14 +859,8 @@ var ss = "\u672A\u5206\u7EC4",
         this.renderVaultPdfLibrary(t);
         return;
       }
-      if (this.hubTab === "search") {
-        this.renderDirectOpenBar(t),
-          this.renderSearchResults(t),
-          this.renderDirectViewer(t);
-        return;
-      }
-      if (this.hubTab === "pipeline") {
-        this.renderPipelineTab(t);
+      if (this.hubTab === "search" || this.hubTab === "pipeline") {
+        this.renderLiteratureWorkbench(t);
         return;
       }
       let i = t.createDiv({ cls: "rss-toolbar" }),
@@ -898,6 +904,14 @@ var ss = "\u672A\u5206\u7EC4",
         });
       // 订阅流面板保持纯粹：下载队列、检索结果、临时浏览器都已迁到各自的
       // 子面板（pipeline / search），订阅文章不再被任务队列遮挡。
+      if (!this.__radarProfileLoaded && !this.__radarProfileLoading) {
+        this.__radarProfileLoading = true;
+        this.loadRadarProfile().finally(() => {
+          this.__radarProfileLoaded = true;
+          this.__radarProfileLoading = false;
+          if (this.container && this.container.isConnected && this.hubTab === "feed") this.rerender();
+        });
+      }
       this.renderRadarBar(t);
       let h = this.selectedArticleId
         ? this.data.articles.find((y) => y.id === this.selectedArticleId)
@@ -1049,99 +1063,533 @@ var ss = "\u672A\u5206\u7EC4",
           this.rerender();
       }).open();
     }
-    renderStream(t) {
-      t.empty();
-      let e = t.createDiv({ cls: "rss-filter-bar" }),
-        s = [
-          ["all", "\u5168\u90E8"],
-          ["unread", "\u672A\u8BFB"],
-          ["starred", "\u2B50 \u6536\u85CF"],
-          ["radar-high", "\u4E3B\u63A8\u8350"],
-          ["radar-explore", "\u{1F331} \u63A2\u7D22"],
-        ];
-      for (let [a, l] of s) {
-        let c = e.createEl("button", {
-          cls: "rss-filter" + (this.filter === a ? " active" : ""),
-          text: l,
+    rssFilterRules() {
+      const rules = this.data.rssFetchFilterRules;
+      if (!rules || typeof rules !== "object" || Array.isArray(rules)) {
+        this.data.rssFetchFilterRules = {};
+      }
+      const saved = this.data.rssFetchFilterRules;
+      saved.includeKeywords = typeof saved.includeKeywords === "string" ? saved.includeKeywords : "";
+      saved.excludeKeywords = typeof saved.excludeKeywords === "string" ? saved.excludeKeywords : "";
+      return saved;
+    }
+    parseFilterKeywordList(raw) {
+      return String(raw || "").split(/[,，;；\r\n]+/).map(word => word.trim().toLowerCase()).filter(Boolean);
+    }
+    rssArticleDoi(article) {
+      try {
+        return schNormalizeDoi(article.doi) || Dc(article) || "";
+      } catch {
+        return "";
+      }
+    }
+    rssArticleKeys(article) {
+      const doi = this.rssArticleDoi(article).toLowerCase();
+      const feedId = String(article.feedId || "");
+      const id = String(article.id || "");
+      const link = String(article.link || "").trim();
+      const homepage = this.data.feeds.find(feed => feed.id === feedId)?.siteUrl;
+      return [
+        id && "feed:" + JSON.stringify([feedId, id]),
+        doi && "doi:" + doi,
+        link && link !== homepage && "url:" + link,
+      ].filter(Boolean);
+    }
+    isArticleDismissed(article, dismissed = new Set(this.data.dismissedArticleIds || [])) {
+      return this.rssArticleKeys(article).some(key => dismissed.has(key))
+        || dismissed.has(String(article.id || ""))
+        || (article.link && !this.data.feeds.some(feed => feed.siteUrl === article.link) && dismissed.has(article.link));
+    }
+    matchesRssFetchFilter(article, rules = this.rssFilterRules(), now = Date.now()) {
+      const include = this.parseFilterKeywordList(rules.includeKeywords);
+      const exclude = this.parseFilterKeywordList(rules.excludeKeywords);
+      const doi = this.rssArticleDoi(article);
+      if (rules.onlyWithDoi && !doi) return false;
+      const maxAge = Number(rules.maxAgeDays) || 0;
+      if (maxAge > 0 && (!article.published || Number(article.published) < now - maxAge * 864e5)) return false;
+      const text = [article.title, article.summary, article.author, article.contentHtml && Xe(article.contentHtml), doi]
+        .filter(Boolean).join(" ").toLowerCase();
+      if (exclude.some(keyword => text.includes(keyword))) return false;
+      if (!include.length) return true;
+      return rules.includeMode === "all"
+        ? include.every(keyword => text.includes(keyword))
+        : include.some(keyword => text.includes(keyword));
+    }
+    deleteRssArticle(article) {
+      return this.batchDeleteRssArticles([article]);
+    }
+    async batchDeleteRssArticles(articles) {
+      const ids = new Set(articles.filter(Boolean).map(article => JSON.stringify([article.feedId, article.id])));
+      if (!ids.size) return;
+      const removed = this.data.articles.filter(article => ids.has(JSON.stringify([article.feedId, article.id])));
+      if (!removed.length) return;
+      const dismissed = new Set(this.data.dismissedArticleIds || []);
+      for (const article of removed) {
+        this.rssArticleKeys(article).forEach(key => dismissed.add(key));
+        this.__rssSelectedIds?.delete(this.rssSelectionKey(article));
+      }
+      this.data.dismissedArticleIds = [...dismissed];
+      this.data.articles = this.data.articles.filter(article => !ids.has(JSON.stringify([article.feedId, article.id])));
+      if (removed.some(article => article.id === this.selectedArticleId)) {
+        this.selectedArticleId = null;
+        this.currentWebview?.remove();
+        this.currentWebview = null;
+      }
+      await this.save();
+      this.rerender();
+      new Ne.Notice("已从订阅流移除 " + removed.length + " 篇。刷新时会跳过。");
+    }
+    literatureSelectedFolder() {
+      const target = this.data.downloadTarget || "";
+      return this.customLiteratureFolder(target)?.relative
+        || (target ? target + "/literature/downloaded-pdfs" : schLiteratureRoot(this.plugin) + "/downloaded-pdfs");
+    }
+    async queueLiteraturePapers(records, { name, auto = true, source = "rss" } = {}) {
+      const target = this.pipelineBatchFolder({ downloadFolder: this.literatureSelectedFolder() });
+      const keyFor = (doi, url) => doi ? "doi:" + doi.toLowerCase() : url ? "url:" + url : "";
+      const pending = new Set();
+      for (const item of this.manualDownloadQueue || []) {
+        try {
+          if (this.pipelineBatchFolder(item).absolute === target.absolute) {
+            pending.add(keyFor(this.rssArticleDoi(item), this.pipelinePublicDownloadUrl(item.url)));
+          }
+        } catch {
+          // A different, unavailable task does not block this batch.
+        }
+      }
+      const entries = [];
+      let duplicates = 0, skipped = 0, manual = 0;
+      for (const record of records) {
+        const doi = this.rssArticleDoi(record);
+        const articleUrl = this.pipelinePublicDownloadUrl(record.link || record.url);
+        const homepage = this.data.feeds.find(feed => feed.id === record.feedId)?.siteUrl;
+        const url = doi ? "https://doi.org/" + doi : articleUrl !== homepage ? articleUrl : "";
+        const pdf = this.pipelinePublicDownloadUrl(record.pdfUrl) || (/\.pdf(?:$|[?#])/i.test(articleUrl) ? articleUrl : "");
+        const key = keyFor(doi, url || pdf);
+        if (!key) { skipped++; continue; }
+        if (pending.has(key)) { duplicates++; continue; }
+        pending.add(key);
+        if (!doi && !pdf) manual++;
+        entries.push({
+          doi,
+          url: url || pdf,
+          title: record.title || doi || "订阅文献",
+          workspace: target.root,
+          downloadFolder: target.relative,
+          reason: doi || pdf ? "等待下载" : "无 DOI，可打开网页手动抓取",
+          resolution_status: doi && !pdf ? "pending" : "resolved",
+          pdfCandidates: pdf ? [pdf] : [],
         });
-        c.onclick = () => {
-          (this.filter = a), (this.streamRenderCount = Rc), this.rerender();
+      }
+      const stats = { added: entries.length, duplicates, skipped, manual };
+      if (!entries.length) return stats;
+      const state = this.reconcilePipelineBatches();
+      const ids = [];
+      for (let offset = 0; offset < entries.length; offset += 500) {
+        const id = source + "-batch-" + window.require("node:crypto").randomUUID();
+        const items = entries.slice(offset, offset + 500).map((entry, index) => ({ ...entry, id: id + ":" + index, batchId: id }));
+        state.batches.push({
+          id, name: name || "文献下载",
+          created_at: new Date().toISOString(), workspace: target.root, downloadFolder: target.relative,
+          source, total: items.length, completed: [], dismissed: [], item_ids: items.map(item => item.id),
+          collapsed: false, status: "idle", duplicates: 0,
+        });
+        ids.push(id);
+        this.syncPipelineBatchQueue([...(this.manualDownloadQueue || []), ...items]);
+      }
+      await this.save();
+      if (this.hubTab === "search") this.refreshPipelineBatchView();
+      if (auto && entries.some(item => item.doi || item.pdfCandidates.length)) {
+        for (const id of ids) void this.runPipelineDownloadBatch(id).catch(error => new Ne.Notice(String(error.message || error)));
+      }
+      return stats;
+    }
+    showQueuedLiterature({ added, duplicates, skipped, manual }) {
+      const parts = [added ? "已加入批处理 " + added + " 篇" : "没有新增下载任务"];
+      if (manual) parts.push(manual + " 篇可在批次中手动抓取");
+      if (duplicates) parts.push("跳过 " + duplicates + " 篇待处理重复项");
+      if (skipped) parts.push(skipped + " 篇缺少可用链接");
+      new Ne.Notice(parts.join(" · "), 4500);
+    }
+    async batchDownloadRssArticles(articles) {
+      if (!articles.length) return;
+      try {
+        const name = this.selectedFeedId ? this.feedTitle(this.selectedFeedId) : "所选文献";
+        this.showQueuedLiterature(await this.queueLiteraturePapers(articles, { name: "订阅流 · " + name }));
+      } catch (error) {
+        new Ne.Notice("无法加入批处理 · " + String(error.message || error));
+      }
+    }
+    async downloadRssArticle(article, button) {
+      const mode = this.data.rssDownloadMode || "batch_auto";
+      const doi = this.rssArticleDoi(article);
+      const direct = this.pipelinePublicDownloadUrl(article.link);
+      const homepage = this.data.feeds.find(feed => feed.id === article.feedId)?.siteUrl;
+      const url = (direct !== homepage && direct) || (doi ? "https://doi.org/" + doi : "");
+      const targetWorkspace = this.data.downloadTarget || "";
+      let hidden;
+      if (button) button.disabled = true;
+      try {
+        if (mode === "batch_auto") {
+          this.showQueuedLiterature(await this.queueLiteraturePapers([article], {
+            name: "订阅流 · " + (this.feedTitle(article.feedId) || "下载"),
+          }));
+          return;
+        }
+        if (!url) {
+          throw new Error("该文献缺少可用的文章链接");
+        }
+        if (mode === "browser_open") {
+          this.openDirectPage(url, { title: article.title, doi, targetWorkspace });
+          return;
+        }
+        hidden = await this.loadUrlInHiddenWebview(url, 9e4);
+        await new Promise(resolve => window.setTimeout(resolve, 1200));
+        const status = { innerHTML: "", setText() {}, setAttribute() {}, removeAttribute() {} };
+        const result = await this.clipAndSummarize(hidden.webview, { ...article, link: url, doi, targetWorkspace }, status, {
+          throwOnError: true, openResult: false, quiet: true, skipSummary: mode === "clip_only",
+        });
+        if (!["completed", "skipped_existing"].includes(result?.status)) throw new Error("网页没有返回可保存的全文");
+        new Ne.Notice(result.status === "completed" ? "文献已保存" : "文献已存在");
+        this.rerender();
+      } catch (error) {
+        new Ne.Notice("下载未完成 · " + String(error.message || error), 6000);
+      } finally {
+        hidden?.dispose();
+        if (button) button.disabled = false;
+      }
+    }
+    rssSelectionKey(article) {
+      return JSON.stringify([article.feedId, article.id]);
+    }
+    renderRssArticleSelection(host, article) {
+      this.__rssSelectedIds ||= new Set();
+      const box = host.createEl("input", { cls: "sch-rss-card-check", attr: { type: "checkbox", "aria-label": "选择 " + article.title } });
+      const key = this.rssSelectionKey(article);
+      box.checked = this.__rssSelectedIds.has(key);
+      box.onclick = event => event.stopPropagation();
+      box.onchange = () => {
+        if (box.checked) this.__rssSelectedIds.add(key);
+        else this.__rssSelectedIds.delete(key);
+        this.rerender();
+      };
+    }
+    renderRssArticleActions(host, article) {
+      const download = host.createEl("button", { cls: "rss-card-btn sch-rss-card-dl-btn", text: "一键下载", attr: { type: "button" } });
+      download.onclick = event => { event.stopPropagation(); void this.downloadRssArticle(article, download); };
+      const remove = host.createEl("button", { cls: "rss-card-btn sch-rss-card-del-btn", text: "移除", attr: { type: "button", title: "从订阅流移除，刷新时跳过" } });
+      remove.onclick = event => { event.stopPropagation(); void this.deleteRssArticle(article); };
+    }
+    renderStream(t11) {
+      t11.empty();
+      this.__rssSelectedIds || (this.__rssSelectedIds = /* @__PURE__ */ new Set());
+      let e8 = t11.createDiv({ cls: "rss-filter-bar sch-rss-stream-toolbar" }), s9 = [
+        ["all", "全部"],
+        ["unread", "未读"],
+        ["starred", "⭐ 收藏"],
+        ["radar-high", "主推荐"],
+        ["radar-explore", "🌱 探索"]
+      ];
+      for (let [a10, l8] of s9) {
+        let c10 = e8.createEl("button", {
+          cls: "rss-filter" + (this.filter === a10 ? " active" : ""),
+          text: l8
+        });
+        c10.onclick = () => {
+          this.filter = a10, this.streamRenderCount = Rc, this.rerender();
         };
       }
-      e.createDiv({ cls: "rss-filter-spacer" }).addClass(
-        "sch-static-style-161",
-      );
-      let r = this.getVisibleArticles();
-      if (r.some((a) => !a.read)) {
-        let a = e.createEl("button", {
+
+      const searchInput = e8.createEl("input", {
+        cls: "rss-add-input sch-rss-live-search",
+        attr: { type: "search", placeholder: "搜索标题、摘要、作者或 DOI…", value: this.__rssStreamSearch || "" }
+      });
+      searchInput.value = this.__rssStreamSearch || "";
+      searchInput.oninput = () => {
+        this.__rssStreamSearch = searchInput.value;
+        this.streamRenderCount = Rc;
+        this.rerender();
+        const inputAfter = this.container?.querySelector(".sch-rss-live-search");
+        if (inputAfter) {
+          inputAfter.focus();
+          const len = inputAfter.value.length;
+          inputAfter.setSelectionRange(len, len);
+        }
+      };
+
+      const rules = this.rssFilterRules();
+      const hasActiveRule = Boolean(rules.enabled || rules.liveFilter || rules.includeKeywords.trim() || rules.excludeKeywords.trim() || rules.onlyWithDoi || Number(rules.maxAgeDays) > 0);
+      const filterToggleBtn = e8.createEl("button", {
+        cls: "rss-filter sch-rss-rule-toggle" + (this.__rssFilterDrawerOpen || hasActiveRule ? " active" : ""),
+        text: `🎯 抓取筛选设置${rules.enabled ? " (已开启自动过滤)" : ""}`
+      });
+      filterToggleBtn.onclick = () => {
+        this.__rssFilterDrawerOpen = !this.__rssFilterDrawerOpen;
+        this.rerender();
+      };
+
+      e8.createDiv({ cls: "rss-filter-spacer" }).addClass("sch-static-style-161");
+
+      this.renderLiteratureSaveTarget(e8);
+      const modeSelect = e8.createEl("select", {
+        cls: "rss-add-input sch-rss-dl-mode-select",
+        attr: { title: "选择点击「⬇ 一键下载」时的默认下载方式" }
+      });
+      for (const [mVal, mLabel] of [
+        ["batch_auto", "⬇ 方式：批处理自动下 PDF"],
+        ["clip_summary", "⬇ 方式：抓全文+AI总结"],
+        ["clip_only", "⬇ 方式：仅抓全文笔记"],
+        ["browser_open", "⬇ 方式：内置浏览器打开"]
+      ]) {
+        modeSelect.createEl("option", { text: mLabel, attr: { value: mVal } });
+      }
+      modeSelect.value = this.data.rssDownloadMode || "batch_auto";
+      modeSelect.onchange = () => {
+        this.data.rssDownloadMode = modeSelect.value;
+        this.save();
+      };
+
+      let r12 = this.getVisibleArticles();
+      const selectedArticles = r12.filter(article => this.__rssSelectedIds.has(this.rssSelectionKey(article)));
+      const queueButton = e8.createEl("button", { cls: "rss-btn", text: "查看下载队列", attr: { type: "button" } });
+      queueButton.onclick = () => {
+        this.__focusPipelineSection = true;
+        this.hubTab = this.data.hubTab = "search";
+        this.currentWebview?.remove();
+        this.currentWebview = null;
+        void this.save();
+        this.rerender();
+      };
+
+      const selectAllBtn = e8.createEl("button", {
+        cls: "rss-filter",
+        text: selectedArticles.length && selectedArticles.length === r12.length ? "取消全选" : `全选 (${r12.length})`
+      });
+      selectAllBtn.disabled = !r12.length;
+      selectAllBtn.onclick = () => {
+        if (selectedArticles.length && selectedArticles.length === r12.length) {
+          for (const article of r12) this.__rssSelectedIds.delete(this.rssSelectionKey(article));
+        } else {
+          for (const article of r12) this.__rssSelectedIds.add(this.rssSelectionKey(article));
+        }
+        this.rerender();
+      };
+
+      const batchDlBtn = e8.createEl("button", {
+        cls: "rss-btn rss-btn-primary sch-rss-batch-btn",
+        text: selectedArticles.length ? `加入下载队列 (${selectedArticles.length})` : "将所选加入下载队列"
+      });
+      batchDlBtn.disabled = !selectedArticles.length;
+      batchDlBtn.onclick = async () => {
+        batchDlBtn.disabled = true;
+        try { await this.batchDownloadRssArticles(selectedArticles); }
+        finally { batchDlBtn.disabled = false; }
+      };
+
+      if (selectedArticles.length > 0) {
+        const batchDelBtn = e8.createEl("button", {
+          cls: "rss-filter sch-rss-danger-btn",
+          text: `🗑 删除所选 (${selectedArticles.length})`
+        });
+        batchDelBtn.onclick = () => this.batchDeleteRssArticles(selectedArticles);
+      }
+
+      if (r12.some((a10) => !a10.read)) {
+        let a10 = e8.createEl("button", {
           cls: "rss-filter",
-          text: "\u5168\u90E8\u6807\u4E3A\u5DF2\u8BFB",
+          text: "全部标为已读"
         });
-        a.onclick = () => {
-          r.forEach((l) => (l.read = !0)), this.save(), this.rerender();
+        a10.onclick = () => {
+          r12.forEach((l8) => l8.read = true), this.save(), this.rerender();
         };
       }
-      let n = t.createDiv({ cls: "rss-card-list" });
-      if (r.length === 0) {
-        let a = n.createDiv({
+
+      if (this.__rssFilterDrawerOpen) {
+        this.renderRssFilterDrawer(t11);
+      }
+
+      let n8 = t11.createDiv({ cls: "rss-card-list" });
+      if (r12.length === 0) {
+        let a10 = n8.createDiv({
           cls: "rss-empty-hint",
-          text: this.data.feeds.length
-            ? this.selectedFeedId
-              ? "\u8FD9\u4E2A\u8BA2\u9605\u6E90\u5F53\u524D\u6CA1\u6709\u5DF2\u4FDD\u7559\u7684\u6587\u7AE0\u3002\u53EF\u5355\u72EC\u5237\u65B0\u6B64\u671F\u520A\u3002"
-              : "\u6CA1\u6709\u7B26\u5408\u6761\u4EF6\u7684\u6587\u7AE0\uFF0C\u70B9\u300C\u5168\u90E8\u5237\u65B0\u300D\u6293\u53D6\u6700\u65B0\u5185\u5BB9\u3002"
-            : "\u6DFB\u52A0\u8BA2\u9605\u6E90\u540E\u5373\u53EF\u5728\u8FD9\u91CC\u770B\u5230\u6587\u732E\u4FE1\u606F\u6D41\u3002",
+          text: this.data.feeds.length ? this.selectedFeedId ? "这个订阅源当前没有符合筛选条件的文章。可调整筛选条件或单独刷新此期刊。" : "没有符合条件的文章，可调整筛选条件或点「全部刷新」抓取最新内容。" : "添加订阅源后即可在这里看到文献信息流。"
         });
         if (this.selectedFeedId) {
-          let l = this.data.feeds.find((c) => c.id === this.selectedFeedId);
-          if (l) {
-            let c = a.createEl("button", {
+          let l8 = this.data.feeds.find((c10) => c10.id === this.selectedFeedId);
+          if (l8) {
+            let c10 = a10.createEl("button", {
               cls: "rss-btn rss-btn-primary",
-              text: l.refreshing ? "\u6B63\u5728\u5237\u65B0\u6B64\u671F\u520A\u2026" : "\u5237\u65B0\u6B64\u671F\u520A",
+              text: l8.refreshing ? "正在刷新此期刊…" : "刷新此期刊"
             });
-            (c.disabled = !!l.refreshing || this.refreshing),
-              (c.onclick = () => this.refreshOneFeed(l));
+            c10.disabled = !!l8.refreshing || this.refreshing, c10.onclick = () => this.refreshOneFeed(l8);
           }
         }
         return;
       }
-      let visibleCount = Math.min(this.streamRenderCount, r.length);
-      for (let a of r.slice(0, visibleCount)) this.renderCard(n, a);
-      if (visibleCount < r.length) {
-        let loadMoreWrap = n.createDiv({ cls: "rss-load-more" }),
-          loadMoreBtn = loadMoreWrap.createEl("button", {
-            cls: "rss-btn",
-            text: `加载更多（已显示 ${visibleCount}/${r.length}）`,
-          });
+      let visibleCount = Math.min(this.streamRenderCount, r12.length);
+      for (let a10 of r12.slice(0, visibleCount)) this.renderCard(n8, a10);
+      if (visibleCount < r12.length) {
+        let loadMoreWrap = n8.createDiv({ cls: "rss-load-more" }), loadMoreBtn = loadMoreWrap.createEl("button", {
+          cls: "rss-btn",
+          text: `加载更多（已显示 ${visibleCount}/${r12.length}）`
+        });
         loadMoreBtn.onclick = () => {
-          (this.streamRenderCount += Rc), this.rerender();
+          this.streamRenderCount += Rc, this.rerender();
         };
       }
     }
+    renderRssFilterDrawer(container) {
+      const rules = this.rssFilterRules();
+      const drawer = container.createDiv({ cls: "sch-rss-filter-drawer" });
+      const head = drawer.createDiv({ cls: "sch-rss-filter-drawer-head" });
+      const headTitle = head.createDiv();
+      headTitle.createEl("strong", { text: "🎯 订阅流抓取与筛选规则（只抓取/保留您需要的论文）" });
+      headTitle.createEl("small", { text: "支持按课题关键词、排除词、DOI 与发表时间过滤；开启「刷新时自动过滤」后，不符合条件的论文在抓取阶段即被拦截。" });
+
+      const switches = head.createDiv({ cls: "sch-rss-filter-switches" });
+      const autoLabel = switches.createEl("label", { cls: "sch-rss-check-label" });
+      const autoCheck = autoLabel.createEl("input", { attr: { type: "checkbox" } });
+      autoCheck.checked = !!rules.enabled;
+      autoLabel.createEl("span", { text: "刷新订阅时自动过滤（只抓取匹配论文）" });
+      autoCheck.onchange = () => {
+        rules.enabled = autoCheck.checked;
+        this.save();
+        this.rerender();
+      };
+
+      const liveLabel = switches.createEl("label", { cls: "sch-rss-check-label" });
+      const liveCheck = liveLabel.createEl("input", { attr: { type: "checkbox" } });
+      liveCheck.checked = !!rules.liveFilter;
+      liveLabel.createEl("span", { text: "在当前列表中实时隐藏不匹配文章" });
+      liveCheck.onchange = () => {
+        rules.liveFilter = liveCheck.checked;
+        this.save();
+        this.rerender();
+      };
+
+      const grid = drawer.createDiv({ cls: "sch-rss-filter-grid" });
+      const incCol = grid.createDiv({ cls: "sch-rss-filter-field" });
+      const incHead = incCol.createDiv({ cls: "sch-rss-filter-field-head" });
+      incHead.createEl("label", { text: "✅ 包含关键词（匹配标题/摘要/作者，多个词用逗号分隔）" });
+      const modeSel = incHead.createEl("select", { cls: "rss-add-input" });
+      modeSel.createEl("option", { text: "命中任一词即可 (OR)", attr: { value: "any" } });
+      modeSel.createEl("option", { text: "必须同时包含 (AND)", attr: { value: "all" } });
+      modeSel.value = rules.includeMode || "any";
+      const incInput = incCol.createEl("input", {
+        cls: "rss-add-input",
+        attr: { type: "text", placeholder: "例如：photocatal, CeO2, BiVO4, plasmon, Au, CO2, electrocatal" }
+      });
+      incInput.value = rules.includeKeywords || "";
+
+      const excCol = grid.createDiv({ cls: "sch-rss-filter-field" });
+      excCol.createEl("label", { text: "🚫 排除关键词（命中任一词即不抓取/直接过滤）" });
+      const excInput = excCol.createEl("input", {
+        cls: "rss-add-input",
+        attr: { type: "text", placeholder: "例如：erratum, correction, retraction, editorial, clinical" }
+      });
+      excInput.value = rules.excludeKeywords || "";
+
+      const foot = drawer.createDiv({ cls: "sch-rss-filter-foot" });
+      const optsLeft = foot.createDiv({ cls: "sch-rss-filter-opts" });
+      const doiLabel = optsLeft.createEl("label", { cls: "sch-rss-check-label" });
+      const doiCheck = doiLabel.createEl("input", { attr: { type: "checkbox" } });
+      doiCheck.checked = !!rules.onlyWithDoi;
+      doiLabel.createEl("span", { text: "仅抓取含有效 DOI 的正式论文" });
+
+      const ageLabel = optsLeft.createEl("label", { cls: "sch-rss-check-label" });
+      ageLabel.createEl("span", { text: "发表时间范围：" });
+      const ageSelect = ageLabel.createEl("select", { cls: "rss-add-input" });
+      for (const [days, txt] of [
+        ["0", "不限时间"],
+        ["7", "最近 7 天"],
+        ["30", "最近 30 天"],
+        ["90", "最近 90 天"],
+        ["180", "最近半年"],
+        ["365", "最近 1 年"]
+      ]) {
+        ageSelect.createEl("option", { text: txt, attr: { value: days } });
+      }
+      ageSelect.value = String(rules.maxAgeDays || 0);
+
+      const statusInfo = foot.createEl("small", { cls: "sch-rss-filter-stat" });
+      const updateStats = () => {
+        const tempRules = {
+          ...rules,
+          includeKeywords: incInput.value,
+          includeMode: modeSel.value,
+          excludeKeywords: excInput.value,
+          onlyWithDoi: doiCheck.checked,
+          maxAgeDays: Number(ageSelect.value) || 0
+        };
+        const allArts = (this.data.articles || []).filter((a) => !this.selectedFeedId || a.feedId === this.selectedFeedId);
+        const matched = allArts.filter((a) => this.matchesRssFetchFilter(a, tempRules));
+        const unmatchedUnstarred = allArts.filter((a) => !a.starred && !this.matchesRssFetchFilter(a, tempRules));
+        statusInfo.setText(`当前范围共 ${allArts.length} 篇：符合条件 ${matched.length} 篇 · 可清理不匹配（未收藏）${unmatchedUnstarred.length} 篇`);
+        return { tempRules, unmatchedUnstarred };
+      };
+      updateStats();
+
+      for (const el2 of [incInput, excInput, modeSel, doiCheck, ageSelect]) {
+        el2.oninput = () => updateStats();
+        el2.onchange = () => {
+          const { tempRules } = updateStats();
+          Object.assign(rules, tempRules);
+          this.save();
+          if (rules.liveFilter) this.rerender();
+        };
+      }
+
+      const actionsRight = foot.createDiv({ cls: "sch-batch-actions" });
+      if (this.radarProfile && this.radarProfile.title) {
+        const fillFromRadar = actionsRight.createEl("button", {
+          cls: "rss-btn",
+          text: "✨ 填入当前课题关键词",
+          attr: { type: "button" }
+        });
+        fillFromRadar.onclick = () => {
+          const raw = String(this.radarProfile.title || "").trim();
+          if (raw && !incInput.value.includes(raw)) {
+            incInput.value = [incInput.value.trim(), raw].filter(Boolean).join(", ");
+            rules.includeKeywords = incInput.value;
+            this.save();
+            this.rerender();
+          }
+        };
+      }
+      const pruneBtn = actionsRight.createEl("button", {
+        cls: "rss-btn rss-btn-primary",
+        text: "🧹 立即清理现有不匹配文献",
+        attr: { type: "button" }
+      });
+      pruneBtn.onclick = () => {
+        const { tempRules, unmatchedUnstarred } = updateStats();
+        Object.assign(rules, tempRules);
+        this.save();
+        if (!unmatchedUnstarred.length) {
+          new Ne.Notice("当前没有需要清理的不匹配文献");
+          return;
+        }
+        if (window.confirm("从订阅流移除 " + unmatchedUnstarred.length + " 篇不匹配的文献？")) {
+          void this.batchDeleteRssArticles(unmatchedUnstarred);
+        }
+      };
+    }
     getVisibleArticles() {
-      return this.data.articles
-        .filter(
-          (t) =>
-            this.selectedFeedId === null || t.feedId === this.selectedFeedId,
-        )
-        .filter(
-          (t) =>
-            this.filter === "all" ||
-            (this.filter === "unread"
-              ? !t.read
-              : this.filter === "starred"
-                ? t.starred
-                : this.filter === "radar-high"
-                  ? (this.currentRadarScore(t) == null
-                      ? void 0
-                      : this.currentRadarScore(t).tier) === "high"
-                  : this.filter === "radar-explore"
-                    ? (() => {
-                        let e = this.currentRadarScore(t);
-                        return !!e && e.tier !== "high" && e.explorationValue >= 70;
-                      })()
-                    : !0),
-        )
-        .sort((t, e) => e.published - t.published);
+      const q = String(this.__rssStreamSearch || "").trim().toLowerCase();
+      const rules = this.rssFilterRules();
+      const dismissed = new Set(this.data.dismissedArticleIds || []);
+      return this.data.articles.filter(
+        (t11) => !this.isArticleDismissed(t11, dismissed) && (this.selectedFeedId === null || t11.feedId === this.selectedFeedId)
+      ).filter(
+        (t11) => !rules.liveFilter || this.matchesRssFetchFilter(t11, rules)
+      ).filter(
+        (t11) => !q || [t11.title, t11.summary, t11.author, t11.doi, this.feedTitle(t11.feedId)].filter(Boolean).join(" ").toLowerCase().includes(q)
+      ).filter(
+        (t11) => this.filter === "all" || (this.filter === "unread" ? !t11.read : this.filter === "starred" ? t11.starred : this.filter === "radar-high" ? (this.currentRadarScore(t11) == null ? void 0 : this.currentRadarScore(t11).tier) === "high" : this.filter === "radar-explore" ? (() => {
+          let e8 = this.currentRadarScore(t11);
+          return !!e8 && e8.tier !== "high" && e8.explorationValue >= 70;
+        })() : true)
+      ).sort((t11, e8) => e8.published - t11.published);
     }
     feedTitle(t) {
       var e, s;
@@ -1169,6 +1617,7 @@ var ss = "\u672A\u5206\u7EC4",
       }
       let i = s.createDiv({ cls: "rss-card-body" }),
         r = i.createDiv({ cls: "rss-card-top" });
+      this.renderRssArticleSelection(r, e);
       r.createSpan({ cls: "rss-card-feed", text: this.feedTitle(e.feedId) }),
         e.published &&
           r.createSpan({
@@ -1241,6 +1690,7 @@ var ss = "\u672A\u5206\u7EC4",
         (c.onclick = (h) => {
           h.stopPropagation(), (e.read = !e.read), this.save(), this.rerender();
         });
+      this.renderRssArticleActions(a, e);
       // 卡片入口（2026-08-20 用户反馈立项）：已抓取过全文/总结的文献，在卡片
       // 上直接给「全文」「总结」按钮，点开对应笔记；不再让用户猜存放地址。
       try {
@@ -1968,7 +2418,8 @@ var ss = "\u672A\u5206\u7EC4",
     async startManualCaptureBatch(items) {
       if (this.__pipelineDownloadRunning) return new Ne.Notice("请先暂停自动下载，再开始手动下载");
       if (this.__manualCaptureBatchRunning) {
-        new Ne.Notice("批量抓取正在运行");
+        this.__manualCaptureController?.setMinimized?.(!1);
+        new Ne.Notice("批量抓取正在运行，已展开抓取窗口");
         return;
       }
       const queue = (Array.isArray(items) ? items : this.manualDownloadQueue).filter((item) => item && /^https?:\/\/\S+$/i.test(item.url || ""));
@@ -1996,32 +2447,117 @@ var ss = "\u672A\u5206\u7EC4",
       let lastReason = "";
       const addReason = (reason) => { lastReason = reason; report.reasons[reason] = (report.reasons[reason] || 0) + 1; };
       const publisherCounts = new Map(), challengeStreak = new Map(), blocked = new Set();
-      let stop = !1, skip = !1, manualCapture = !1, lastStartedAt = 0;
+      let stop = !1, skip = !1, manualCapture = !1, paused = !1, minimized = !1, lastStartedAt = 0;
       let signalStop;
       const stopped = new Promise((resolve) => { signalStop = resolve; });
       const interruptible = (operation) => Promise.race([
         operation,
         stopped.then(() => { throw new Error("批量抓取已停止"); }),
       ]);
+      // 非阻塞悬浮/可收起工作窗：不铺全屏遮罩，切换标签页/编辑笔记/对话均不打断后台下载
       const overlay = document.createElement("div");
-      overlay.setCssStyles({ position: "fixed", inset: "0", zIndex: "10000", background: "rgba(12,18,30,.78)", display: "flex", alignItems: "center", justifyContent: "center", padding: "20px" });
+      overlay.className = "scholarium-manual-capture-dock";
+      let dockPos = null;
+      const clampDockPos = (left, top, w, h) => {
+        const vw = Number(window.innerWidth) || 1280;
+        const vh = Number(window.innerHeight) || 800;
+        return {
+          left: Math.max(12, Math.min(Math.max(12, vw - w - 12), left)),
+          top: Math.max(12, Math.min(Math.max(12, vh - h - 12), top)),
+        };
+      };
+      const applyDockLayout = (needsAttention = !1) => {
+        const vw = Number(window.innerWidth) || 1280;
+        const vh = Number(window.innerHeight) || 800;
+        const targetW = minimized ? Math.min(480, Math.max(280, vw - 24)) : Math.min(780, Math.max(360, Math.round(vw * 0.62)));
+        const targetH = minimized ? 110 : Math.min(540, Math.max(300, Math.round(vh * 0.65)));
+        if (dockPos) dockPos = clampDockPos(dockPos.left, dockPos.top, targetW, targetH);
+        overlay.setCssStyles({
+          position: "fixed",
+          left: dockPos ? `${dockPos.left}px` : "auto",
+          top: dockPos ? `${dockPos.top}px` : "auto",
+          right: dockPos ? "auto" : "20px",
+          bottom: dockPos ? "auto" : "20px",
+          zIndex: "920",
+          width: `${targetW}px`,
+          height: minimized ? "auto" : `${targetH}px`,
+          maxWidth: "calc(100vw - 24px)",
+          maxHeight: minimized ? "150px" : "calc(100vh - 24px)",
+          overflow: "hidden",
+          background: "var(--background-primary)",
+          border: needsAttention ? "2px solid var(--text-warning)" : "1px solid var(--background-modifier-border)",
+          borderRadius: "12px",
+          boxShadow: "0 12px 36px rgba(0, 0, 0, 0.32)",
+          padding: "10px 12px",
+          display: "flex",
+          flexDirection: "column",
+          gap: "8px",
+          pointerEvents: "auto",
+        });
+      };
+      applyDockLayout(!1);
       const dialog = overlay.createDiv({ cls: "scholarium-manual-capture-batch" });
-      dialog.setCssStyles({ width: "min(1280px,97vw)", height: "min(920px,94vh)", background: "var(--background-primary)", borderRadius: "12px", padding: "12px", display: "flex", flexDirection: "column", gap: "8px" });
+      dialog.setCssStyles({ width: "100%", height: "100%", display: "flex", flexDirection: "column", gap: "8px", minHeight: "0" });
       const bar = dialog.createDiv();
-      bar.setCssStyles({ display: "flex", alignItems: "center", gap: "8px" });
+      bar.setCssStyles({ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", cursor: "move", userSelect: "none" });
       const status = bar.createEl("p", { text: "准备批量抓取…" });
-      status.setCssStyles({ flex: "1", margin: "0" });
-      const retry = bar.createEl("button", { text: "刷新本页" });
+      status.setCssStyles({ flex: "1", minWidth: "180px", margin: "0", fontSize: "12.5px", lineHeight: "1.35" });
+      const pauseButton = bar.createEl("button", { text: "⏸ 暂停" });
+      const retry = bar.createEl("button", { text: "刷新" });
       const captureButton = bar.createEl("button", { text: "抓取当前 PDF/页面", cls: "mod-cta" });
       const skipButton = bar.createEl("button", { text: "跳过这篇" });
+      const minButton = bar.createEl("button", { text: "🗕 后台运行", attr: { title: "收起浏览器画面到右下角状态条，切换窗口/标签页不会中断自动下载" } });
       const stopButton = bar.createEl("button", { text: "结束本轮", cls: "mod-warning" });
       const webview = document.createElement("webview");
       webview.setAttribute("partition", "persist:scholarium-research-browser");
       webview.setAttribute("src", "about:blank");
-      webview.setCssStyles({ width: "100%", flex: "1", minHeight: "0" });
+      const applyWebviewVisibility = () => {
+        if (minimized) {
+          // 保持挂载在 document.body 且非 display:none，确保 Chromium 后台正常加载 PDF
+          dialog.setCssStyles({ height: "auto" });
+          webview.setCssStyles({ width: "1px", height: "1px", top: "0", left: "0", flex: "none", opacity: "0.01", pointerEvents: "none", position: "absolute" });
+          footer.setCssStyles({ display: "none" });
+        } else {
+          dialog.setCssStyles({ height: "100%" });
+          webview.setCssStyles({ width: "100%", height: "auto", flex: "1", minHeight: "0", opacity: "1", pointerEvents: "auto", position: "static" });
+          footer.setCssStyles({ color: "var(--text-muted)", display: "block" });
+        }
+      };
       dialog.appendChild(webview);
-      const footer = dialog.createEl("small", { text: "PDF 已在网页中打开时，可点“抓取当前 PDF/页面”；会提取内置 PDF Viewer 背后的真实文件。使用当前研究浏览器登录态，不会绕过验证码或自动登录。" });
-      footer.setCssStyles({ color: "var(--text-muted)" });
+      const footer = dialog.createEl("small", { text: "非阻塞后台抓取：你可以随时切换标签页、编辑笔记或使用织研者，任务不会中断；也可点“🗕 后台运行”收起画面。遇到需登录或人机验证时会自动提醒。" });
+      applyWebviewVisibility();
+
+      // 支持拖拽窗口位置
+      let dragState = null;
+      bar.addEventListener("mousedown", (ev) => {
+        if (ev.target instanceof HTMLElement && ev.target.closest("button")) return;
+        const rect = overlay.getBoundingClientRect();
+        dragState = { startX: ev.clientX, startY: ev.clientY, left: rect.left, top: rect.top, w: rect.width || 480, h: rect.height || 100 };
+        ev.preventDefault();
+      });
+      const onMouseMove = (ev) => {
+        if (!dragState) return;
+        dockPos = clampDockPos(dragState.left + (ev.clientX - dragState.startX), dragState.top + (ev.clientY - dragState.startY), dragState.w, dragState.h);
+        overlay.setCssStyles({ left: `${dockPos.left}px`, top: `${dockPos.top}px`, right: "auto", bottom: "auto" });
+      };
+      const onMouseUp = () => { dragState = null; };
+      window.addEventListener?.("mousemove", onMouseMove);
+      window.addEventListener?.("mouseup", onMouseUp);
+
+      const setMinimized = (val) => {
+        minimized = typeof val === "boolean" ? val : !minimized;
+        minButton.setText(minimized ? "🗖 展开画面" : "🗕 后台运行");
+        applyDockLayout(!1);
+        applyWebviewVisibility();
+        this.refreshPipelineBatchView?.();
+      };
+      const togglePause = () => {
+        paused = !paused;
+        pauseButton.setText(paused ? "▶ 继续" : "⏸ 暂停");
+        this.refreshPipelineBatchView?.();
+      };
+      pauseButton.onclick = togglePause;
+      minButton.onclick = () => setMinimized();
       retry.onclick = () => { try { typeof webview.reloadIgnoringCache === "function" ? webview.reloadIgnoringCache() : webview.reload(); } catch (_) {} };
       captureButton.onclick = () => { manualCapture = !0; status.setText("正在抓取当前 PDF/页面…"); };
       const stopNavigation = () => { try { if (typeof webview.stop === "function") webview.stop(); } catch (_) {} };
@@ -2030,10 +2566,24 @@ var ss = "\u672A\u5206\u7EC4",
         if (stop) return;
         stop = !0;
         skip = !0;
+        paused = !1;
         stopNavigation();
+        window.removeEventListener?.("mousemove", onMouseMove);
+        window.removeEventListener?.("mouseup", onMouseUp);
         overlay.remove();
         signalStop();
       };
+      this.__manualCaptureController = {
+        getStatusText: () => status.textContent || "",
+        isPaused: () => paused,
+        isMinimized: () => minimized,
+        setMinimized,
+        togglePause,
+        skipCurrent: () => skipButton.click(),
+        captureCurrent: () => captureButton.click(),
+        stopBatch: () => stopButton.click(),
+      };
+      this.refreshPipelineBatchView?.();
       webview.addEventListener("new-window", (event) => {
         const target = String(event.url || "");
         if (/^https?:/i.test(target)) { event.preventDefault?.(); webview.loadURL(target); }
@@ -2085,18 +2635,30 @@ var ss = "\u672A\u5206\u7EC4",
             if (blocked.has(publisher)) { report.skipped++; addReason("出版社已熔断"); continue; }
             if ((publisherCounts.get(publisher) || 0) >= 20) { report.skipped++; addReason("出版社本轮已达 20 篇上限"); continue; }
           }
+          while (paused && !stop) {
+            status.setText(`⏸ 已暂停 · 待处理 ${index + 1}/${queue.length} · 点击“继续”恢复自动下载`);
+            await wait(500);
+          }
+          if (stop) break;
           const delay = Math.max(0, 10000 - (Date.now() - lastStartedAt));
           if (delay) {
             status.setText(`限速等待 ${Math.ceil(delay / 1000)} 秒 · 下一篇 ${index + 1}/${queue.length}`);
-            for (let left = delay; left > 0 && !stop; left -= 500) await wait(Math.min(500, left));
+            for (let left = delay; left > 0 && !stop; left -= 500) {
+              while (paused && !stop) await wait(500);
+              await wait(Math.min(500, left));
+            }
             if (stop) break;
           }
           lastStartedAt = Date.now();
           skip = !1;
           this.__lastManualClaimError = "";
-          status.setText(`正在打开 ${index + 1}/${queue.length} · ${item.title || item.doi || publisher}`);
+          applyDockLayout(!1);
+          status.setText(`正在加载 ${index + 1}/${queue.length} · ${item.title || item.doi || publisher}`);
+          this.refreshPipelineBatchView?.();
           try {
+            stopNavigation();
             await navigate(item.url);
+            if (!stop) status.setText(`已打开 ${index + 1}/${queue.length} · ${item.title || item.doi || publisher}`);
             if (stop) break;
             if (!skip && !manualCapture) await wait(1600);
             let assessment = null, gaveUp = "", counted = !1, publisherFixed = !viaResolver;
@@ -2164,9 +2726,10 @@ var ss = "\u672A\u5206\u7EC4",
                   }
                 }
                 if (Date.now() - interventionSince >= 10 * 60000) { gaveUp = "等待人工验证/登录超过 10 分钟"; break; }
-                status.setText(`${index + 1}/${queue.length} · ` + (quick.kind === "login"
-                  ? "请在本窗口登录机构账号（只需一次，登录后本轮其余文献会自动沿用）；登录完成后自动继续"
-                  : "请在本窗口完成人机验证；通过后会自动继续"));
+                applyDockLayout(!0);
+                status.setText(`⚠ ${index + 1}/${queue.length} · ` + (quick.kind === "login"
+                  ? "需登录机构账号（只需一次，可点“展开画面”登录，其余功能照常使用）"
+                  : "需完成人机验证（可点“展开画面”处理，通过后自动继续）"));
                 await wait(2500);
                 continue;
               }
@@ -2266,6 +2829,9 @@ var ss = "\u672A\u5206\u7EC4",
         this.data.manualCaptureLastReport = report;
         this.save();
         this.__manualCaptureBatchRunning = !1;
+        this.__manualCaptureController = null;
+        window.removeEventListener?.("mousemove", onMouseMove);
+        window.removeEventListener?.("mouseup", onMouseUp);
         const pendingBatch = this.pipelineBatchState().batches.find((batch) => batch.queued);
         if (pendingBatch && !stop) window.setTimeout(() => this.runPipelineDownloadBatch(pendingBatch.id, !!pendingBatch.resolve_only), 0);
         try { overlay.remove(); } catch (_) {}
@@ -2818,15 +3384,17 @@ var ss = "\u672A\u5206\u7EC4",
           added_at: meta.added_at || previous.added_at || (file.stat && file.stat.ctime ? new Date(file.stat.ctime).toISOString() : new Date().toISOString()) };
       };
       for (const file of files.filter((f) => this.isLiteratureMatrixNote(f))) {
-        const text = await read(file), fm = this.app.metadataCache.getFileCache(file)?.frontmatter || {};
-        const metadata = this.literatureMatrixMetadata(file, text, fm, this.isManualLiteratureSummary(file, text, fm));
+        const fm = this.app.metadataCache.getFileCache(file)?.frontmatter || {};
+        const isSummary = /literature[-_]summary/i.test(String(fm.type || "")) || /(?:文献总结|literature[-_ ]summary)/i.test(file.basename || "");
+        const hasCachedMatrixFields = fm.matrix_fields && typeof fm.matrix_fields === "object" && Object.keys(fm.matrix_fields).length > 0;
+        const needsDiskRead = !Object.keys(fm).length || !fm.title || (isSummary && !hasCachedMatrixFields);
+        const text = needsDiskRead ? await read(file) : "";
+        const metadata = this.literatureMatrixMetadata(file, text, fm, text ? this.isManualLiteratureSummary(file, text, fm) : false);
         if (!this.isLiteratureMatrixDocument(file, fm, metadata)) continue;
         const record = rowFor(file, metadata);
         record.note_paths = [file.path];
-        const isSummary = /literature[-_]summary/i.test(String(fm.type || "")) || /(?:文献总结|literature[-_ ]summary)/i.test(file.basename || "");
         if (isSummary) record.summary_path = file.path;
         else record.ai = {};
-        if (record.summary_path === file.path) record.summary_text = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").replace(/^#\s+[^\n]*\n/, "").trim();
         noteRows.push(record);
       }
       for (const file of files.filter((f) => this.isVaultLibraryPdf(f))) {
@@ -2874,7 +3442,7 @@ var ss = "\u672A\u5206\u7EC4",
         for (const field of ["title", "year", "doi", "authors", "journal"]) if (note[field] && (!row[field] || field === "title")) row[field] = note[field];
         row.tags = this.literatureMatrixTags([...this.literatureMatrixTags(row.tags).map((tag) => tag.full), ...this.literatureMatrixTags(note.tags).map((tag) => tag.full)]).map((tag) => tag.full).join("; ");
         row.note_paths.push(note.path);
-        if (note.summary_path) { row.summary_path = note.summary_path; row.summary_text = note.summary_text || ""; if (note.summary_basis) row.summary_basis = note.summary_basis; }
+        if (note.summary_path) { row.summary_path = note.summary_path; if (note.summary_basis) row.summary_basis = note.summary_basis; }
         if (note.status !== "未读") row.status = note.status;
         if (note.summary_path === note.path) for (const field of this.literatureMatrixFields()) if (note.ai[field]) row.ai[field] = note.ai[field];
         row.mtime = Math.max(row.mtime, note.mtime);
@@ -2886,8 +3454,9 @@ var ss = "\u672A\u5206\u7EC4",
         const summary = row.summary_path && resolveLink(row.summary_path, row.path);
         if (summary && this.isLiteratureMatrixPath(summary.path) && /\.md$/i.test(summary.path) && !row.note_paths.includes(summary.path)) {
           const fm = this.app.metadataCache.getFileCache(summary)?.frontmatter || {};
-          const text = await read(summary);
-          const meta = this.literatureMatrixMetadata(summary, text, fm, this.isManualLiteratureSummary(summary, text, fm));
+          const hasCachedMatrixFields = fm.matrix_fields && typeof fm.matrix_fields === "object" && Object.keys(fm.matrix_fields).length > 0;
+          const text = (!Object.keys(fm).length || !hasCachedMatrixFields) ? await read(summary) : "";
+          const meta = this.literatureMatrixMetadata(summary, text, fm, text ? this.isManualLiteratureSummary(summary, text, fm) : false);
           for (const field of this.literatureMatrixFields()) if (meta.ai[field]) row.ai[field] = meta.ai[field];
           row.status = meta.status; row.summary_path = summary.path;
         }
@@ -3523,7 +4092,7 @@ var ss = "\u672A\u5206\u7EC4",
               Object.assign(item, result);
               if (result.pdfUrl && !item.pdfCandidates.length) item.pdfCandidates = [result.pdfUrl];
             }
-            if (!resolveOnly) {
+            if (!resolveOnly && (item.doi || item.pdfCandidates?.length)) {
               item.reason = "正在尝试自动下载";
               await this.downloadPipelineBatchPdf(item, batch);
             }
@@ -3569,10 +4138,23 @@ var ss = "\u672A\u5206\u7EC4",
       button(formActions, "保存任务", () => create(false));
       button(formActions, "检索并自动下载", () => create(true), true);
       box.createEl("p", { cls: "sch-batch-muted", text: "每个批次独立保存进度和文件夹。成功下载的文献自动移出待处理；未完成的可手动打开。删除任务不会删除已保存的文件。" });
+      if (this.__manualCaptureBatchRunning && this.__manualCaptureController) {
+        const ctrl = this.__manualCaptureController;
+        const liveBar = box.createDiv({ cls: "sch-download-batch" });
+        liveBar.setCssStyles({ padding: "10px 12px", marginBottom: "10px", border: "1px solid var(--interactive-accent)", borderRadius: "8px", background: "var(--background-secondary)" });
+        liveBar.createEl("strong", { text: "🔄 半自动批量抓取正在后台运行（切换标签页/窗口不会中断）" });
+        liveBar.createEl("p", { cls: "sch-batch-muted", text: ctrl.getStatusText() || "正在运行…" });
+        const liveActs = liveBar.createDiv({ cls: "sch-batch-actions" });
+        button(liveActs, ctrl.isPaused() ? "▶ 继续下载" : "⏸ 暂停下载", () => ctrl.togglePause());
+        button(liveActs, ctrl.isMinimized() ? "🗖 展开抓取窗口" : "🗕 收起抓取窗口", () => ctrl.setMinimized());
+        button(liveActs, "抓取当前页", () => ctrl.captureCurrent(), true);
+        button(liveActs, "跳过当前篇", () => ctrl.skipCurrent());
+        button(liveActs, "结束本轮", () => ctrl.stopBatch());
+      }
       if (!state.batches.length) box.createEl("p", { text: "当前没有下载任务，可在上方批量粘贴 DOI。" });
       for (const batch of state.batches.slice().reverse()) {
         const items = this.manualDownloadQueue.filter((r) => this.pipelineBatchGroup(r) === batch.id);
-        const details = box.createEl("details", { cls: "sch-download-batch" }); details.open = !batch.collapsed;
+        const details = box.createEl("details", { cls: "sch-download-batch", attr: { "data-batch-id": batch.id } }); details.open = !batch.collapsed;
         details.ontoggle = () => { batch.collapsed = !details.open; this.save(); };
         const summary = details.createEl("summary");
         summary.createEl("strong", { text: batch.name });
@@ -3961,19 +4543,18 @@ var ss = "\u672A\u5206\u7EC4",
       e.setCssStyles({ display: "flex", gap: "4px", margin: "0 0 8px", borderBottom: "1px solid var(--background-modifier-border)", paddingBottom: "6px" });
       let s = [
         ["feed", "订阅流"],
-        ["search", "检索与下载"],
+        ["search", "检索与下载 · 批处理"],
         ["zotero", "Zotero 文库"],
         ["vault", "Vault 文献库"],
-        ["pipeline", "Pipeline 待处理"],
       ];
       for (let [i, r] of s) {
         let n = e.createEl("button", {
-          cls: "rss-btn" + (this.hubTab === i ? " rss-btn-primary" : ""),
+          cls: "rss-btn" + ((this.hubTab === i || i === "search" && this.hubTab === "pipeline") ? " rss-btn-primary" : ""),
           attr: { type: "button" },
         });
         n.setCssStyles({ borderRadius: "6px" });
         n.appendChild(document.createTextNode(r));
-        if (i === "pipeline" && this.manualDownloadQueue.length) {
+        if (i === "search" && this.manualDownloadQueue.length) {
           let a = n.createEl("span", { text: String(this.manualDownloadQueue.length) });
           a.setCssStyles({ marginLeft: "6px", background: "var(--color-orange)", color: "var(--text-on-accent)", borderRadius: "8px", padding: "0 6px", fontSize: "0.8em" });
         }
@@ -4565,12 +5146,96 @@ var ss = "\u672A\u5206\u7EC4",
             }
           else l.push(String((c.reason && c.reason.message) || c.reason));
         this.searchResults = n.slice(0, 20);
+        this.recordLiteratureSearchHistory({ query: e, engine: "meta", count: n.length, results: this.searchResults });
         n.length || (this.searchError = l.length ? "两个来源都未返回结果：" + l.join("；") : "没有找到匹配的文献。");
       } catch (s) {
         this.searchError = "检索失败：" + String((s && s.message) || s);
       } finally {
         this.searching = !1, this.rerender();
       }
+    }
+    renderLiteratureWorkbench(host) {
+      const focus = this.hubTab === "pipeline" || this.__focusPipelineSection;
+      this.__focusPipelineSection = false;
+      this.hubTab = this.data.hubTab = "search";
+      const wrap = host.createDiv({ cls: "sch-unified-search-pipeline-pane" });
+      const nav = wrap.createDiv({ cls: "rss-hub-tabs" });
+      const sections = {};
+      for (const [key, label] of [["search", "检索"], ["queue", "下载队列"], ["history", "历史记录"]]) {
+        const button = nav.createEl("button", { cls: "rss-btn", text: label, attr: { type: "button" } });
+        button.onclick = () => sections[key]?.scrollIntoView({ block: "start" });
+      }
+      sections.search = wrap.createDiv();
+      this.renderDirectOpenBar(sections.search);
+      this.renderDirectViewer(sections.search);
+      this.renderSearchResults(sections.search);
+      sections.queue = wrap.createDiv();
+      this.renderPipelineTab(sections.queue);
+      sections.history = wrap.createDiv();
+      this.renderSearchHistoryWorkbench(sections.history);
+      if (focus) window.requestAnimationFrame(() => sections.queue.scrollIntoView({ block: "start" }));
+    }
+    renderLiteratureSaveTarget(host, cls = "rss-add-input") {
+      const select = host.createEl("select", { cls, attr: { "aria-label": "文献保存位置" } });
+      select.createEl("option", { text: "📁 保存至：文献总库", value: "" });
+      for (const project of this.__zoteroProjects || []) {
+        select.createEl("option", { text: "📁 课题：" + project.name, value: project.path });
+      }
+      for (const folder of this.data.literatureSaveFolders || []) {
+        select.createEl("option", { text: "📁 " + folder, value: "folder:" + folder });
+      }
+      const current = this.data.downloadTarget || "";
+      if (current && !Array.from(select.options).some(option => option.value === current)) {
+        select.createEl("option", { text: "📁 " + current.replace(/^folder:/, ""), value: current });
+      }
+      select.createEl("option", { text: "＋ 添加自定义文件夹…", value: ":custom:" });
+      select.value = current;
+      select.onchange = () => {
+        if (select.value !== ":custom:") {
+          this.data.downloadTarget = select.value;
+          void this.save();
+          return;
+        }
+        select.value = this.data.downloadTarget || "";
+        const modal = new Ne.Modal(this.app);
+        modal.titleEl.setText("添加文献保存文件夹");
+        const form = modal.contentEl.createEl("form");
+        const input = form.createEl("input", { attr: { type: "text", placeholder: "例如 Research/文献", "aria-label": "库内文件夹路径", required: "" } });
+        input.value = String(this.data.downloadTarget || "").startsWith("folder:") ? this.data.downloadTarget.slice(7) : "";
+        form.createEl("button", { text: "保存", attr: { type: "submit" } });
+        const error = form.createEl("p", { attr: { role: "alert" } });
+        form.onsubmit = async event => {
+          event.preventDefault();
+          try {
+            const folder = this.pipelineBatchFolder({ downloadFolder: input.value.trim() });
+            if ((await this.app.vault.adapter.stat(folder.relative))?.type === "file") {
+              throw new Error("该路径已有同名文件");
+            }
+            this.data.literatureSaveFolders = [...new Set([...(this.data.literatureSaveFolders || []), folder.relative])];
+            this.data.downloadTarget = "folder:" + folder.relative;
+            await this.save();
+            modal.close();
+            this.rerender();
+          } catch (failure) {
+            error.setText(String(failure.message || failure));
+          }
+        };
+        modal.open();
+        input.focus();
+      };
+      if (!this.__zoteroProjects && !this.__literatureProjectsLoading) {
+        this.__literatureProjectsLoading = true;
+        void this.listProjectDirs().then(projects => {
+          this.__zoteroProjects = projects;
+          if (this.hubTab === "search" || this.hubTab === "feed") this.rerender();
+        }).catch(error => console.warn("[RssFeedBoard] Unable to list project folders", error))
+          .finally(() => { this.__literatureProjectsLoading = false; });
+      }
+    }
+    customLiteratureFolder(target) {
+      return String(target || "").startsWith("folder:")
+        ? this.pipelineBatchFolder({ downloadFolder: target.slice(7) })
+        : null;
     }
     renderDirectOpenBar(t) {
       let e = t.createDiv({ cls: "rss-direct-bar" });
@@ -4580,11 +5245,12 @@ var ss = "\u672A\u5206\u7EC4",
         attr: { type: "text", placeholder: "检索文献（关键词或 DOI 回车），或粘贴文献页 URL 后点「打开网页」…" },
       });
       s.setCssStyles({ flex: "1" });
+      this.renderLiteratureSaveTarget(e);
       let i = e.createEl("button", { cls: "rss-btn", text: "打开网页" }),
         r = e.createEl("button", { cls: "rss-btn rss-btn-primary", text: "检索文献" });
       (i.onclick = () => {
         let n = s.value.trim();
-        n && this.openDirectPage(n);
+        n && this.openDirectPage(n, { targetWorkspace: this.data.downloadTarget || "" });
       }),
         (r.onclick = () => {
           let n = s.value.trim();
@@ -4595,7 +5261,7 @@ var ss = "\u672A\u5206\u7EC4",
           let a = s.value.trim();
           if (!a) return;
           // 回车智能分派：整串是 URL 就直接打开，否则按关键词/DOI 检索。
-          this.resolveDirectOpenTarget(a) && !/^(?:doi:)?10\./i.test(a) ? this.openDirectPage(a) : this.searchLiterature(a);
+          this.resolveDirectOpenTarget(a) && !/^(?:doi:)?10\./i.test(a) ? this.openDirectPage(a, { targetWorkspace: this.data.downloadTarget || "" }) : this.searchLiterature(a);
         });
     }
     renderSearchResults(t) {
@@ -4612,13 +5278,6 @@ var ss = "\u672A\u5206\u7EC4",
       i.setCssStyles({ flex: "1" });
       // 下载目标路由：检索面板的下载默认仍进文献总库；选择课题后，抓取全文
       // 与打开网页后的 PDF 直连下载都会保存到该课题的 literature/downloaded-pdfs。
-      let rt = s.createEl("select", { cls: "rss-add-input", attr: { title: "下载到：抓取全文/PDF 直连下载的保存位置" } });
-      rt.setCssStyles({ maxWidth: "220px" });
-      rt.createEl("option", { text: "下载到：文献总库", value: "" });
-      for (let pj of this.__zoteroProjects || []) rt.createEl("option", { text: "课题：" + pj.name, value: pj.path });
-      rt.value = this.data.downloadTarget || "";
-      rt.onchange = () => { this.data.downloadTarget = rt.value, this.save(); };
-      this.__zoteroProjects || this.listProjectDirs().then((pj) => { this.__zoteroProjects = pj, this.hubTab === "search" && this.rerender(); });
       const oaCandidates = (this.searchResults || []).filter((record) => record.oa && /^https?:\/\//i.test(String(record.pdfUrl || "")));
       if (oaCandidates.length) {
         const bulk = s.createEl("button", { cls: "rss-btn rss-btn-primary", text: `批量下载 OA（${oaCandidates.length}）` });
@@ -4647,6 +5306,12 @@ var ss = "\u672A\u5206\u7EC4",
           p = h.createEl("button", { cls: "rss-btn", text: "抓取全文+总结" });
         (d.onclick = () => this.openDirectPage(n.url || n.doi, { title: n.title, doi: n.doi, targetWorkspace: this.data.downloadTarget || "" })),
         (p.onclick = () => this.clipSearchResult(n, p));
+        const batch = h.createEl("button", { cls: "rss-btn", text: "加入下载队列", attr: { type: "button" } });
+        batch.onclick = async () => {
+          try {
+            this.showQueuedLiterature(await this.queueLiteraturePapers([n], { name: "检索结果 · " + this.searchQuery, source: "search", auto: false }));
+          } catch (error) { new Ne.Notice(String(error.message || error)); }
+        };
       }
     }
     async queueOpenAccessDownloads(records, button) {
@@ -4662,12 +5327,14 @@ var ss = "\u672A\u5206\u7EC4",
       let queued = 0, failed = 0;
       try {
         const tools = schEvidenceTools(this.plugin);
+        const saveFolder = this.customLiteratureFolder(this.data.downloadTarget);
         for (const record of candidates) {
           try {
             const input = {
               pdf_url: String(record.pdfUrl),
               file_name: String(record.doi || record.title || "open-access-paper").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 100) + ".pdf",
               title: String(record.title || "").slice(0, 500),
+              ...(saveFolder ? { target_folder: saveFolder.relative } : {}),
             };
             await tools.actions.runAsync(tools.vault, "rss.fetch_pdf", input, { dryRun: true, by: "literature-search-batch-oa" });
             tools.queue.submit(tools.vault, "rss.fetch_pdf", input, { by: "literature-search-batch-oa" });
@@ -4679,6 +5346,282 @@ var ss = "\u672A\u5206\u7EC4",
       } finally {
         if (failed || !queued) button.disabled = false;
       }
+    }
+    literatureSearchHistoryList() {
+      if (!Array.isArray(this.data.literatureSearchHistory)) {
+        this.data.literatureSearchHistory = [];
+      }
+      return this.data.literatureSearchHistory;
+    }
+    recordLiteratureSearchHistory(entry) {
+      const query = String(entry && entry.query || "").trim();
+      if (!query) return;
+      const list = this.literatureSearchHistoryList();
+      const engine = String(entry.engine || "meta");
+      const key = `${engine}::${query.toLowerCase()}`;
+      const existingIdx = list.findIndex((item) => `${item.engine || "meta"}::${String(item.query || "").toLowerCase()}` === key);
+      const prev = existingIdx >= 0 ? list[existingIdx] : null;
+      const record = {
+        id: (prev && prev.id) || ("sh-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7)),
+        query,
+        engine,
+        engineLabel: String(entry.engineLabel || (prev && prev.engineLabel) || "学术元检索"),
+        mode: String(entry.mode || (prev && prev.mode) || "api"),
+        at: (/* @__PURE__ */ new Date()).toISOString(),
+        count: typeof entry.count === "number" ? entry.count : (prev && typeof prev.count === "number" ? prev.count : 0),
+        url: String(entry.url || (prev && prev.url) || ""),
+        pinned: Boolean(prev && prev.pinned),
+        results: Array.isArray(entry.results) ? entry.results.slice(0, 20) : (prev && Array.isArray(prev.results) ? prev.results : [])
+      };
+      if (existingIdx >= 0) list.splice(existingIdx, 1);
+      list.unshift(record);
+      const pinned = list.filter((it) => it.pinned);
+      const unpinned = list.filter((it) => !it.pinned).slice(0, 35);
+      this.data.literatureSearchHistory = [...pinned, ...unpinned];
+      this.save();
+    }
+    renderSearchHistoryWorkbench(container) {
+      if (this.directWeb) return;
+      const wb = container.createDiv({ cls: "sch-search-workbench" });
+
+      const historyCard = wb.createDiv({ cls: "sch-search-wb-card sch-search-history-card" });
+      const historyHead = historyCard.createDiv({ cls: "sch-search-wb-head" });
+      const historyTitleWrap = historyHead.createDiv();
+      historyTitleWrap.createEl("h4", { text: "🕘 检索与 Pipeline 批处理历史记录" });
+      historyTitleWrap.createEl("small", { text: "统一留存您的单独检索记录与 Pipeline / 批量下载任务记录，点击即可恢复结果或定位到对应批次" });
+
+      const searchHistoryList = this.literatureSearchHistoryList();
+      const batchState = this.reconcilePipelineBatches();
+      const pipelineBatches = (batchState.batches || []).slice().reverse();
+
+      const histFilter = this.__unifiedHistoryFilter || (this.__unifiedHistoryFilter = "all");
+      const headRight = historyHead.createDiv({ cls: "sch-history-head-controls" });
+      if (searchHistoryList.length > 0) {
+        const clearBtn = headRight.createEl("button", {
+          cls: "rss-btn",
+          text: "清空未固定检索",
+          attr: { type: "button" }
+        });
+        clearBtn.onclick = () => {
+          this.data.literatureSearchHistory = searchHistoryList.filter((it) => it.pinned);
+          this.save();
+          this.rerender();
+        };
+      }
+
+      const filterRow = historyCard.createDiv({ cls: "sch-history-type-tabs" });
+      const unifiedEntries = [
+        ...pipelineBatches.map((b) => ({
+          kind: "pipeline",
+          id: "batch:" + b.id,
+          batch: b,
+          at: b.created_at || "",
+          pinned: false
+        })),
+        ...searchHistoryList.map((s) => ({
+          kind: "search",
+          id: s.id,
+          search: s,
+          at: s.at || "",
+          pinned: Boolean(s.pinned)
+        }))
+      ].sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return String(b.at || "").localeCompare(String(a.at || ""));
+      });
+
+      for (const [fKey, fLabel] of [
+        ["all", `全部记录 (${unifiedEntries.length})`],
+        ["pipeline", `Pipeline 批处理 (${pipelineBatches.length})`],
+        ["search", `单独检索 (${searchHistoryList.length})`]
+      ]) {
+        const btn = filterRow.createEl("button", {
+          cls: "sch-batch-filter-pill" + (histFilter === fKey ? " is-active" : ""),
+          text: fLabel,
+          attr: { type: "button" }
+        });
+        btn.onclick = () => {
+          this.__unifiedHistoryFilter = fKey;
+          this.rerender();
+        };
+      }
+
+      const visibleEntries = unifiedEntries.filter((entry) => histFilter === "all" || entry.kind === histFilter);
+
+      if (!visibleEntries.length) {
+        const empty = historyCard.createDiv({ cls: "sch-search-history-empty" });
+        empty.createEl("strong", { text: "当前分类下暂无历史记录" });
+        empty.createEl("p", { text: "运行文献 Pipeline、创建批量下载批次或在上方输入关键词进行单独检索后，所有记录都会自动汇总在此。" });
+      } else {
+        const listEl = historyCard.createDiv({ cls: "sch-search-history-list" });
+        for (const entry of visibleEntries) {
+          if (entry.kind === "pipeline") {
+            const b = entry.batch;
+            const pendingItems = (this.manualDownloadQueue || []).filter((r12) => this.pipelineBatchGroup(r12) === b.id);
+            const completedCount = (b.completed || []).length;
+            const totalCount = Math.max(b.total || 0, completedCount + pendingItems.length);
+            const isPipe = b.source === "pipeline" || /^run:/i.test(b.id) || /课题管线/.test(b.name || "");
+
+            const row = listEl.createDiv({ cls: "sch-search-history-row is-pipeline-entry" });
+            const main = row.createDiv({ cls: "sch-search-history-main" });
+            const top = main.createDiv({ cls: "sch-search-history-top" });
+            top.createEl("span", {
+              cls: "sch-history-mode-badge is-pipeline",
+              text: isPipe ? "⚡ Pipeline 批处理" : b.source === "rss" ? "📥 订阅流批处理" : b.source === "search" ? "检索结果批处理" : "📦 DOI 批处理"
+            });
+            const titleEl = top.createEl("strong", { cls: "sch-history-query-text", text: b.name || "批处理任务" });
+            const jumpToBatch = () => {
+              b.collapsed = false;
+              if (this.__pipelineBatchFilter) {
+                this.__pipelineBatchFilter.tab = "all";
+                this.__pipelineBatchFilter.query = "";
+              }
+              this.save();
+              this.rerender();
+              window.setTimeout(() => {
+                const cardEl = this.container && this.container.querySelector(`.sch-download-batch[data-batch-id="${CSS.escape(b.id)}"]`);
+                if (cardEl) {
+                  cardEl.open = true;
+                  cardEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                }
+              }, 60);
+            };
+            titleEl.onclick = jumpToBatch;
+
+            top.createEl("span", {
+              cls: "sch-history-count-badge",
+              text: `已下载 ${completedCount}/${totalCount}${pendingItems.length ? ` · 待处理 ${pendingItems.length}` : completedCount === totalCount ? " · 已完成" : " · 无待处理项"}`
+            });
+            if (b.created_at && !Number.isNaN(Date.parse(b.created_at))) {
+              const d = new Date(b.created_at);
+              const pad = (n) => String(n).padStart(2, "0");
+              top.createEl("time", {
+                cls: "sch-history-time",
+                text: `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+              });
+            }
+            const folderText = b.downloadFolder || (b.workspace ? b.workspace + "/literature/downloaded-pdfs" : "");
+            if (folderText) {
+              main.createDiv({ cls: "sch-history-preview", text: `📁 保存目录：${folderText}` });
+            }
+
+            const acts = row.createDiv({ cls: "sch-search-history-actions" });
+            const locateBtn = acts.createEl("button", { cls: "rss-btn rss-btn-primary", text: "定位批次", attr: { type: "button" } });
+            locateBtn.onclick = jumpToBatch;
+
+            const openDirBtn = acts.createEl("button", { cls: "rss-btn", text: "📂 打开目录", attr: { type: "button" } });
+            openDirBtn.onclick = () => {
+              try {
+                const targetInfo = this.pipelineBatchFolder({ downloadFolder: b.downloadFolder, workspace: b.workspace });
+                const fs3 = window.require("node:fs");
+                if (!fs3.existsSync(targetInfo.absolute)) fs3.mkdirSync(targetInfo.absolute, { recursive: true });
+                window.require("electron").shell.openPath(targetInfo.absolute);
+              } catch (err) {
+                new Ne.Notice(err.message || String(err));
+              }
+            };
+
+            const cleanTopic = String(b.topic || b.name || "")
+              .replace(/^课题(?:文献)?管线\s*·\s*/i, "")
+              .replace(/\s*\(\d{2}[-/]\d{2}\s+\d{2}:\d{2}\).*$/, "")
+              .trim();
+            if (cleanTopic && !/^DOI\s*批量下载/i.test(cleanTopic)) {
+              const searchTopicBtn = acts.createEl("button", { cls: "rss-btn", text: "🔍 检索此主题", attr: { type: "button" } });
+              searchTopicBtn.onclick = () => {
+                this.searchQuery = cleanTopic;
+                this.searchLiterature(cleanTopic);
+              };
+            }
+            continue;
+          }
+
+          const item = entry.search;
+          const row = listEl.createDiv({ cls: "sch-search-history-row" + (item.pinned ? " is-pinned" : "") });
+          const main = row.createDiv({ cls: "sch-search-history-main" });
+          const top = main.createDiv({ cls: "sch-search-history-top" });
+          top.createEl("span", {
+            cls: "sch-history-mode-badge " + (item.mode === "browser" ? "is-browser" : "is-api"),
+            text: item.mode === "browser" ? `🌐 单独检索 · ${item.engineLabel || "浏览器"}` : `🔬 单独检索 · ${item.engineLabel || "元检索"}`
+          });
+          const qLink = top.createEl("strong", { cls: "sch-history-query-text", text: item.query });
+          qLink.onclick = () => {
+            this.searchQuery = item.query;
+            if (item.mode === "browser" && item.url) {
+              this.openDirectPage(item.url, { title: `${item.engineLabel}：${item.query}`, targetWorkspace: this.data.downloadTarget || "" });
+            } else if (Array.isArray(item.results) && item.results.length) {
+              this.searchResults = item.results;
+              this.searchError = null;
+              this.rerender();
+            } else {
+              this.searchLiterature(item.query);
+            }
+          };
+          if (item.mode === "api" && typeof item.count === "number") {
+            top.createEl("span", { cls: "sch-history-count-badge", text: `${item.count} 条文献` });
+          }
+          if (item.at && !Number.isNaN(Date.parse(item.at))) {
+            const d = new Date(item.at);
+            const pad = (n) => String(n).padStart(2, "0");
+            top.createEl("time", {
+              cls: "sch-history-time",
+              text: `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+            });
+          }
+          if (Array.isArray(item.results) && item.results.length > 0) {
+            const preview = main.createDiv({ cls: "sch-history-preview" });
+            const sampleTitles = item.results.slice(0, 2).map((r) => r.title).filter(Boolean).join(" · ");
+            if (sampleTitles) preview.setText("包含：" + sampleTitles);
+          }
+
+          const acts = row.createDiv({ cls: "sch-search-history-actions" });
+          if (Array.isArray(item.results) && item.results.length > 0) {
+            const restoreBtn = acts.createEl("button", { cls: "rss-btn rss-btn-primary", text: "查看结果", attr: { type: "button" } });
+            restoreBtn.onclick = () => {
+              this.searchQuery = item.query;
+              this.searchResults = item.results;
+              this.searchError = null;
+              this.rerender();
+            };
+            const doisInResults = item.results.map((r) => r.doi).filter(Boolean);
+            if (doisInResults.length > 0) {
+              const toBatchBtn = acts.createEl("button", { cls: "rss-btn", text: `＋ 转入批处理 (${doisInResults.length})`, attr: { type: "button", title: "将此次检索结果中的 DOI 一键创建为下方批处理下载任务" } });
+              toBatchBtn.onclick = async () => {
+                try {
+                  this.showQueuedLiterature(await this.queueLiteraturePapers(item.results, {
+                    name: "单独检索 · " + item.query, source: "search", auto: false,
+                  }));
+                } catch (error) { new Ne.Notice(String(error.message || error)); }
+              };
+            }
+          }
+          const browserBtn = acts.createEl("button", { cls: "rss-btn", text: "🌐 浏览器检索", attr: { type: "button" } });
+          browserBtn.onclick = () => {
+            this.searchQuery = item.query;
+            if (item.mode === "browser" && item.url) {
+              this.openDirectPage(item.url, { title: `${item.engineLabel}：${item.query}`, targetWorkspace: this.data.downloadTarget || "" });
+            } else {
+              this.openDirectPage("https://scholar.google.com/scholar?q=" + encodeURIComponent(item.query), { title: item.query, targetWorkspace: this.data.downloadTarget || "" });
+            }
+          };
+          const pinBtn = acts.createEl("button", {
+            cls: "rss-btn" + (item.pinned ? " is-active" : ""),
+            text: item.pinned ? "📌 已固定" : "📌 固定",
+            attr: { type: "button", title: "固定在检索记录顶部，不被自动清理" }
+          });
+          pinBtn.onclick = () => {
+            item.pinned = !item.pinned;
+            this.save();
+            this.rerender();
+          };
+          const delBtn = acts.createEl("button", { cls: "rss-btn", text: "删除", attr: { type: "button" } });
+          delBtn.onclick = () => {
+            this.data.literatureSearchHistory = this.literatureSearchHistoryList().filter((it) => it.id !== item.id);
+            this.save();
+            this.rerender();
+          };
+        }
+      }
+
     }
     renderDirectViewer(t) {
       if (!this.directWeb) return;
@@ -6277,7 +7220,7 @@ ${this.literatureMatrixFields().map((field) => field + ":: " + String(matrixFiel
             throw new Error("目标课题不可确定（targetWorkspace 缺失或无效），已阻止下载以避免写入错误目录。请在「文献中心 → Pipeline 待处理」中确认该任务的课题目录后重试。");
           const configuredPdfRoot = schLiteratureRoot(this.plugin);
           let
-            targetPdfFolder = batchSaveFolder || (safeWorkspace
+            targetPdfFolder = batchSaveFolder || this.customLiteratureFolder(e.targetWorkspace)?.absolute || (safeWorkspace
               ? pdfTools.path.join(safeWorkspace, "literature", "downloaded-pdfs")
               : pdfTools.path.join(vaultBase, ...configuredPdfRoot.split("/"), "downloaded-pdfs")),
             savedPdf = R2.savePdfWithDedup(
@@ -6388,6 +7331,8 @@ ${this.literatureMatrixFields().map((field) => field + ":: " + String(matrixFiel
           "② 正在下载正文图片并保存笔记…",
         );
         let Mt = this.extractCitationMeta(c, h);
+        const customFolder = this.customLiteratureFolder(e.targetWorkspace);
+        if (customFolder) Mt.__targetFolder = customFolder.relative;
         if (e.manualQueueId && e.targetWorkspace) {
           const clipTools = schEvidenceTools(this.plugin), vaultBase = clipTools.path.resolve(clipTools.vault), requested = clipTools.path.resolve(e.targetWorkspace), rel = clipTools.path.relative(vaultBase, requested);
           if (!rel.startsWith("..") && !clipTools.path.isAbsolute(rel)) Mt.__targetFolder = (rel ? rel.replace(/\\/g, "/") + "/" : "") + "literature/webclips";
@@ -6610,56 +7555,46 @@ ${this.literatureMatrixFields().map((field) => field + ":: " + String(matrixFiel
         }
       }
     }
-    async refreshFeed(t, e = !0) {
+    async refreshFeed(t11, e8 = true) {
       try {
-        let s =
-          t.sourceType === "crossref"
-            ? await this.fetchCrossref(t)
-            : await this.fetchRss(t);
-        if (!s) throw new Error("\u65E0\u6CD5\u89E3\u6790\u4E3A RSS/Atom");
-        s.title && (t.title = s.title),
-          (t.siteUrl = s.siteUrl),
-          (t.lastFetched = Date.now()),
-          (t.error = void 0);
-        let i = new Set(
-            this.data.articles
-              .filter((n) => n.feedId === t.id)
-              .map((n) => n.id),
-          ),
-          r = 0;
-        for (let n of s.items) {
-          let a = n.id || n.link || t.id + ":" + n.title;
-          !a ||
-            i.has(a) ||
-            (i.add(a),
-            this.data.articles.push({
-              id: a,
-              feedId: t.id,
-              title: n.title || "(\u65E0\u6807\u9898)",
-              link: n.link || t.siteUrl || "",
-              doi: n.doi || Dc(n) || void 0,
-              author: n.author,
-              summary: n.summary,
-              contentHtml: n.contentHtml,
-              imageUrl: n.image,
-              published: n.published || Date.now(),
-              fetchedAt: Date.now(),
-              read: !1,
-              starred: !1,
-            }),
-            r++);
+        let s9 = t11.sourceType === "crossref" ? await this.fetchCrossref(t11) : await this.fetchRss(t11);
+        if (!s9) throw new Error("无法解析为 RSS/Atom");
+        s9.title && (t11.title = s9.title), t11.siteUrl = s9.siteUrl, t11.lastFetched = Date.now(), t11.error = void 0;
+        let i9 = new Set(
+          this.data.articles.filter((n8) => n8.feedId === t11.id).map((n8) => n8.id)
+        ), r12 = 0, filteredOut = 0;
+        const filterRules = this.rssFilterRules();
+        const dismissed = new Set(this.data.dismissedArticleIds || []);
+        for (let n8 of s9.items) {
+          let a10 = n8.id || n8.link || t11.id + ":" + n8.title;
+          if (!a10 || i9.has(a10)) continue;
+          const candidate = {
+            id: a10,
+            feedId: t11.id,
+            title: n8.title || "(无标题)",
+            link: n8.link || "",
+            doi: this.rssArticleDoi(n8) || undefined,
+            author: n8.author,
+            summary: n8.summary,
+            contentHtml: n8.contentHtml,
+            imageUrl: n8.image,
+            published: n8.published || Date.now(),
+            fetchedAt: Date.now(),
+            read: false,
+            starred: false
+          };
+          if (this.isArticleDismissed(candidate, dismissed)) continue;
+          if (filterRules && filterRules.enabled && !this.matchesRssFetchFilter({ ...candidate, published: n8.published }, filterRules)) {
+            filteredOut++;
+            continue;
+          }
+          i9.add(a10);
+          this.data.articles.push(candidate);
+          r12++;
         }
-        e && (this.trimArticles(), await this.save(), this.rerender()),
-          e &&
-            r > 0 &&
-            new Ne.Notice(`\u300C${t.title}\u300D\u65B0\u589E ${r} \u7BC7`);
-      } catch (s) {
-        (t.error = s.message || String(s)),
-          console.warn("[RssFeedBoard] \u6293\u53D6\u5931\u8D25:", t.url, s),
-          e &&
-            (await this.save(),
-            this.rerender(),
-            new Ne.Notice(`\u6293\u53D6\u5931\u8D25\uFF1A${t.error}`));
+        e8 && (this.trimArticles(), await this.save(), this.rerender()), e8 && (r12 > 0 || filteredOut > 0) && new Ne.Notice(`「${t11.title}」新增 ${r12} 篇${filteredOut ? `（已按筛选条件自动过滤 ${filteredOut} 篇不相关文献）` : ""}`);
+      } catch (s9) {
+        t11.error = s9.message || String(s9), console.warn("[RssFeedBoard] 抓取失败:", t11.url, s9), e8 && (await this.save(), this.rerender(), new Ne.Notice(`抓取失败：${t11.error}`));
       }
     }
     async fetchRss(t) {

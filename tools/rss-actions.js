@@ -301,8 +301,11 @@ async function fetchPdf(vault, input, options, live) {
   const filename = sanitizePdfFilename(input.file_name, pdfUrl);
   const ctx = requireLive(live, options.dryRun);
   if (!ctx) return { pdf_url: pdfUrl, page_url: pageUrl, file_name: filename, title: title || null, mode: "dry_run_no_live_context" };
+  const folder = input.target_folder
+    ? ctx.board.pipelineBatchFolder({ downloadFolder: String(input.target_folder) })
+    : { absolute: path.join(vault, "literature", "downloaded-pdfs"), relative: "literature/downloaded-pdfs" };
   if (options.dryRun) {
-    return { pdf_url: pdfUrl, page_url: pageUrl, file_name: filename, title: title || null, target_folder: "literature/downloaded-pdfs" };
+    return { pdf_url: pdfUrl, page_url: pageUrl, file_name: filename, title: title || null, target_folder: folder.relative };
   }
   if (typeof ctx.board.loadUrlInHiddenWebview !== "function" || typeof ctx.board.fetchPdfBytesViaWebview !== "function") {
     throw new Error("live_board_missing_pdf_methods");
@@ -329,7 +332,7 @@ async function fetchPdf(vault, input, options, live) {
         detail: "浏览器会话取回的不是 PDF（很可能是验证页/登录页 HTML）。请在「文献订阅」窗口打开该文献页、完成登录或验证后重试。",
       };
     }
-    const saved = savePdfWithDedup(vault, path.join(vault, "literature", "downloaded-pdfs"), filename, bytes, { source_url: fetched.finalUrl || pdfUrl });
+    const saved = savePdfWithDedup(vault, folder.absolute, filename, bytes, { source_url: fetched.finalUrl || pdfUrl });
     return {
       pdf_url: pdfUrl, title: title || null,
       status: saved.download_status === "already_present" ? "skipped_existing" : "completed",

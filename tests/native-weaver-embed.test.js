@@ -92,9 +92,9 @@ describe("native 织研者 embed: the shipped files", () => {
     assert.match(page, /modelSection\(doc, agentSelect\)/);
     assert.match(page, /\.\.\.host\.agentModels \? \{ agentModels: host\.agentModels \}/);
     assert.match(host, /agentModels: \{/);
-    assert.match(host, /read: async \(agentId\) => readAgentModel/);
-    assert.match(host, /apply: async \(agentId, choice\) => applyAgentModel/);
-    assert.match(host, /scan: async \(\) => scanClaudeModels/);
+    assert.match(host, /read: async \(agentId\) => readSelectedAgentModel/);
+    assert.match(host, /apply: async \(agentId, choice\) => applySelectedAgentModel/);
+    assert.match(host, /scan: async \(agentId\) => agentId === "codex"/);
     assert.match(host, /agentAccess: \{/);
     assert.match(host, /plotTools: schNativeWeaverPlotTools,/);
     assert.ok(!/plotTools: globalThis\.schNativeWeaverPlotTools/.test(host), "不能从浏览器全局读取模块内绘图工厂");
@@ -341,6 +341,8 @@ describe("native 织研者 embed: the host glue", () => {
     const { host } = loadGlue({ mount: (body, d) => { deps = d; return { destroy() {}, isMounted: () => true }; } });
     const { view } = fakeView("native");
     view.app.workspace.openLinkText = async (...args) => { opened.push(args); };
+    view.app.vault.getAbstractFileByPath = (path) =>
+      path === "literature/exports/retrieved-literature.md" ? { path } : null;
     view.switchTab = (tab) => tabs.push(tab);
     view.rssBoard = {
       data: {}, setManualDownloadQueue: (items) => { queued.push(items); view.rssBoard.manualDownloadQueue = items; }, save() {}, rerender() {},

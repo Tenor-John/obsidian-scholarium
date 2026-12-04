@@ -3696,3 +3696,198 @@
 .scholarium-weaver-modal .scholarium-weaver-modal__agent-head {
   width: 100%;
 }
+
+.scholarium-weaver .scholarium-weaver__socratic-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--interactive-accent, #7c5cff);
+  border-radius: 10px;
+  background: var(--background-secondary, #f7f8fa);
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-opt:has(input[type="radio"]) {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-opt input[type="radio"] {
+  flex: 0 0 auto;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-custom {
+  flex-wrap: wrap;
+}
+.scholarium-weaver .scholarium-weaver__socratic-popover[hidden] {
+  display: none !important;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 6px;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-q {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-normal);
+  line-height: 1.45;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-why,
+.scholarium-weaver .scholarium-weaver__socratic-pop-loading {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-opt {
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-opt:hover {
+  border-color: var(--interactive-accent, #7c5cff);
+  background: var(--background-primary-alt, var(--background-secondary));
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-custom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-input,
+.scholarium-weaver .scholarium-weaver__socratic-pop-textarea {
+  flex: 1;
+  font-size: 12.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+.scholarium-weaver .scholarium-weaver__socratic-pop-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  cursor: pointer;
+}
+
+/* Unified high-contrast green checkmark for all Scholarium checkboxes (overrides Obsidian mask-image gray check) */
+.scholarium-dashboard input[type="checkbox"],
+.scholarium-weaver input[type="checkbox"],
+.scholarium-weaver-modal input[type="checkbox"],
+.scholarium-root input[type="checkbox"],
+.sch-socratic-modal input[type="checkbox"] {
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  box-sizing: border-box !important;
+  display: inline-grid !important;
+  place-content: center !important;
+  position: relative !important;
+  width: 17px !important;
+  min-width: 17px !important;
+  max-width: 17px !important;
+  height: 17px !important;
+  min-height: 17px !important;
+  max-height: 17px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 1.5px solid #94a3b8 !important;
+  border-radius: 4px !important;
+  background: var(--background-primary, #ffffff) !important;
+  box-shadow: none !important;
+  cursor: pointer !important;
+  vertical-align: middle !important;
+  transition: background-color 120ms ease, border-color 120ms ease !important;
+}
+.scholarium-dashboard input[type="checkbox"]::before,
+.scholarium-weaver input[type="checkbox"]::before,
+.scholarium-weaver-modal input[type="checkbox"]::before,
+.scholarium-root input[type="checkbox"]::before,
+.sch-socratic-modal input[type="checkbox"]::before {
+  content: none !important;
+  display: none !important;
+}
+.scholarium-dashboard input[type="checkbox"]:hover,
+.scholarium-weaver input[type="checkbox"]:hover,
+.scholarium-weaver-modal input[type="checkbox"]:hover,
+.scholarium-root input[type="checkbox"]:hover,
+.sch-socratic-modal input[type="checkbox"]:hover {
+  border-color: #16a34a !important;
+}
+.scholarium-dashboard input[type="checkbox"]:checked,
+.scholarium-weaver input[type="checkbox"]:checked,
+.scholarium-weaver-modal input[type="checkbox"]:checked,
+.scholarium-root input[type="checkbox"]:checked,
+.sch-socratic-modal input[type="checkbox"]:checked {
+  border-color: #16a34a !important;
+  background-color: #dcfce7 !important;
+  background: #dcfce7 !important;
+}
+.scholarium-dashboard input[type="checkbox"]:checked::after,
+.scholarium-weaver input[type="checkbox"]:checked::after,
+.scholarium-weaver-modal input[type="checkbox"]:checked::after,
+.scholarium-root input[type="checkbox"]:checked::after,
+.sch-socratic-modal input[type="checkbox"]:checked::after {
+  content: "✓" !important;
+  position: static !important;
+  display: block !important;
+  width: auto !important;
+  height: auto !important;
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  color: #15803d !important;
+  font-size: 13px !important;
+  font-weight: 900 !important;
+  line-height: 1 !important;
+  transform: none !important;
+}
+.theme-dark .scholarium-dashboard input[type="checkbox"]:checked,
+.theme-dark .scholarium-weaver input[type="checkbox"]:checked,
+.theme-dark .scholarium-weaver-modal input[type="checkbox"]:checked,
+.theme-dark .scholarium-root input[type="checkbox"]:checked,
+.theme-dark .sch-socratic-modal input[type="checkbox"]:checked {
+  border-color: #22c55e !important;
+  background-color: rgba(34, 197, 94, 0.18) !important;
+  background: rgba(34, 197, 94, 0.18) !important;
+}
+.theme-dark .scholarium-dashboard input[type="checkbox"]:checked::after,
+.theme-dark .scholarium-weaver input[type="checkbox"]:checked::after,
+.theme-dark .scholarium-weaver-modal input[type="checkbox"]:checked::after,
+.theme-dark .scholarium-root input[type="checkbox"]:checked::after,
+.theme-dark .sch-socratic-modal input[type="checkbox"]:checked::after {
+  color: #4ade80 !important;
+}

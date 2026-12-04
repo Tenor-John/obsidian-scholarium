@@ -96,3 +96,19 @@ that reads the locked Ketcher CSS and writes the repository's `styles.css`.
 It does not run in the plugin or write to a user's Vault. Existing persistence
 counts are otherwise unchanged; the fingerprint also reflects source changes
 to replace unsafe DOM assignments with sanitized DOM updates.
+
+# 2026-11-11 plotting and native-chat candidate note
+
+The audited inventory now has 615 sites and no unclassified surfaces, with
+fingerprint `37e30205f1cd8416d57abc405ab083fe8bc7fec3c4cb51403f842bb64880fea3`.
+The five additional sites were inspected individually. One is the explicit
+researcher-triggered literature-matrix export in `src/rss-feed-board.ts`, which
+creates a new Markdown file below the configured literature export folder; its
+compiled counterpart accounts for the matching `main.js` increase. Three are
+`mkdirSync` / `writeFileSync` calls in `src/__tests__/literature-review-pool.test.js`,
+confined to that test's temporary fixture. The chat-dispatch repaint guard adds
+no Vault, adapter, plugin-data, browser-storage, or filesystem write primitive.
+Surface totals are now: Agent UI 40, Bridge runtime 94, Skill runtime 46,
+generated main 167, domain/maintenance tools 128, native Weaver vendor 15,
+gated build source 122, and build tooling 3. Temporary deployment backups were
+kept outside the production scan rather than excluded by loosening the audit.

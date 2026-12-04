@@ -10,6 +10,11 @@ from urllib.error import HTTPError, URLError
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
+_SHARED_DIR = Path(__file__).resolve().parents[2] / "_shared"
+if str(_SHARED_DIR) not in sys.path:
+    sys.path.insert(0, str(_SHARED_DIR))
+import retrieval_reliability as rr
+
 API = "https://api.semanticscholar.org/graph/v1/paper/search"
 FIELDS = "title,year,venue,externalIds,abstract,citationCount,isOpenAccess,openAccessPdf"
 
@@ -54,45 +59,27 @@ def load_query(argv):
                 return raw
     return raw
 
-def fetch(query, api_key, limit=20, attempts=4, timeout=30, delay=2.0):
+def fetch(query, api_key, limit=20, attempts=3, timeout=30, delay=2.0, call_log=None):
     params = {"query": query, "limit": str(limit), "fields": FIELDS}
-    last_error = None
-    for attempt in range(attempts):
-        headers = {"User-Agent": "Scholarium/0.1 (mailto:research-weaver@localhost) semantic-scholar-search"}
-        if api_key:
-            headers["x-api-key"] = api_key
-        req = Request(f"{API}?{urlencode(params)}", headers=headers)
-        try:
-            opener = build_opener(ProxyHandler({}))
-            with opener.open(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8")), None
-        except HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", errors="ignore")[:400]
-            except Exception:
-                pass
-            last_error = f"HTTP {e.code} from Semantic Scholar: {body or e.reason}"
-            if e.code == 429 and attempt + 1 < attempts:
-                # The personal-key pool is ~1 req/s and the Pipeline fires all
-                # sources at once, so one short sleep is not enough. Honour
-                # Retry-After when present, else back off 5s/15s/45s.
-                retry_after = e.headers.get("Retry-After") if e.headers else None
-                try:
-                    wait = float(retry_after) if retry_after else None
-                except (TypeError, ValueError):
-                    wait = None
-                if wait is None:
-                    wait = [5, 15, 45][min(attempt, 2)]
-                time.sleep(wait)
-                continue
-        except URLError as e:
-            last_error = f"could not reach Semantic Scholar: {e.reason}"
-        except Exception as e:
-            last_error = f"unexpected error calling Semantic Scholar: {e}"
-        if attempt + 1 < attempts:
-            time.sleep(delay)
-    return None, last_error
+    headers = {"x-api-key": api_key} if api_key else {}
+    payload, tel = rr.reliable_request(
+        "semantic-scholar",
+        f"{API}?{urlencode(params)}",
+        headers=headers,
+        executed_query=query,
+        has_key=bool(api_key),
+        expect_format="json",
+        max_attempts=attempts,
+        timeout=float(timeout),
+        base_delay=delay,
+        extra_secrets=[api_key] if api_key else None,
+        page_info={"limit": limit},
+    )
+    if call_log is not None:
+        call_log.append(tel)
+    if tel.get("status") in rr.ALL_FAILURE_STATUSES:
+        return None, f"[{tel.get('status')}] {tel.get('error_message')}"
+    return (payload if isinstance(payload, dict) else None), None
 
 def normalize(paper):
     external = paper.get("externalIds") or {}
@@ -120,24 +107,30 @@ def main():
     if not query:
         print(json.dumps({"error": "query required"}, ensure_ascii=False)); return 2
     api_key = load_api_key(root)
+    provider_calls = []
 
-    payload, error = fetch(query, api_key)
+    payload, error = fetch(rr.safe_load_input_text(query), api_key, call_log=provider_calls)
     if error:
+        fail_status = provider_calls[-1].get("status") if provider_calls else rr.STATUS_PROVIDER_UNAVAILABLE
         if not api_key:
             error += " — no Semantic Scholar API key configured; request one at semanticscholar.org/product/api and save it to Scholarium/secrets/semantic-scholar-api-key.txt. Unauthenticated requests are limited to ~1 req/s and are more likely to 429."
         print(json.dumps({
-            "provider": "Semantic Scholar", "skill": "semantic-scholar-search", "query": query,
+            "provider": "Semantic Scholar", "skill": "semantic-scholar-search", "status": fail_status, "executor_completed": False, "query": query,
             "api_key_used": bool(api_key), "run_at": datetime.now(timezone.utc).isoformat(),
-            "result_count_reported": None, "records": [], "error": error,
+            "result_count_reported": None, "records": [], "provider_calls": provider_calls, "error": error,
             "limitations": ["Semantic Scholar request failed after retry; see error field", "no records retrieved this run"]
         }, ensure_ascii=False, indent=2))
         return 0
 
     records = [normalize(p) for p in payload.get("data", [])]
+    ok_status = rr.STATUS_SUCCESS if records else rr.STATUS_SUCCESS_EMPTY
+    if provider_calls:
+        provider_calls[-1]["returned_count"] = len(records)
+        provider_calls[-1]["status"] = ok_status
     print(json.dumps({
-        "provider": "Semantic Scholar", "skill": "semantic-scholar-search", "query": query,
+        "provider": "Semantic Scholar", "skill": "semantic-scholar-search", "status": ok_status, "executor_completed": True, "query": query,
         "api_key_used": bool(api_key), "run_at": datetime.now(timezone.utc).isoformat(),
-        "result_count_reported": payload.get("total"), "records": records,
+        "result_count_reported": payload.get("total"), "provider_calls": provider_calls, "records": records,
         "limitations": ["metadata search only", "openAccessPdf covers only a subset of records; not full-text coverage"]
     }, ensure_ascii=False, indent=2))
     return 0

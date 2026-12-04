@@ -105,12 +105,38 @@ def decode_dataset(raw: bytes) -> tuple[str, str]:
     raise ValueError("dataset encoding is unsupported; save the CSV/TSV as UTF-8, GB18030, or GBK")
 
 
+def _try_delimiter_block(sample: list[str]) -> tuple[str, str] | None:
+    if len(sample) < 2:
+        return None
+    candidates = []
+    for delimiter, label in (("\t", "tab"), (",", "comma"), (";", "semicolon")):
+        counts = {len(line.split(delimiter)) for line in sample}
+        if len(counts) == 1:
+            columns = next(iter(counts))
+            if columns >= 2:
+                candidates.append((columns, delimiter, label))
+    if candidates:
+        candidates.sort(key=lambda item: -item[0])
+        if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+            raise ValueError(
+                f"column separator is ambiguous: {candidates[0][2]} and {candidates[1][2]} both produce "
+                f"{candidates[0][0]} columns; re-export this file as CSV or TSV so the parse is unambiguous"
+            )
+        return candidates[0][1], f"sniffed:{candidates[0][2]}"
+    runs = {len(re.split(r"[ \t]+", line.strip())) for line in sample}
+    if len(runs) == 1 and next(iter(runs)) >= 2:
+        return "whitespace", "sniffed:whitespace-run"
+    return None
+
+
 def sniff_table(text: str, suffix: str) -> tuple[str, int, str]:
     """Resolve (delimiter, skipped_lines, detection) without guessing.
 
     CSV/TSV keep their extension-derived delimiter. TXT/DAT accept exactly one
     stable separator across the sampled header/data rows; ambiguous inputs are
     rejected because a wrong separator can still produce a plausible chart.
+    Instrument exports with leading metadata blocks (e.g. Chromeleon/UV-Vis/XRD)
+    are scanned up to 120 lines for the first stable numeric data table.
     """
     suffix = suffix.lower()
     if suffix in FIXED_DELIMITERS:
@@ -128,25 +154,30 @@ def sniff_table(text: str, suffix: str) -> tuple[str, int, str]:
     if len(sample) < 2:
         raise ValueError("dataset needs a header row and at least one data row")
 
-    candidates = []
-    for delimiter, label in (("\t", "tab"), (",", "comma"), (";", "semicolon")):
-        counts = {len(line.split(delimiter)) for line in sample}
-        if len(counts) == 1:
-            columns = next(iter(counts))
-            if columns >= 2:
-                candidates.append((columns, delimiter, label))
-    if candidates:
-        candidates.sort(key=lambda item: -item[0])
-        if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
-            raise ValueError(
-                f"column separator is ambiguous: {candidates[0][2]} and {candidates[1][2]} both produce "
-                f"{candidates[0][0]} columns; re-export this file as CSV or TSV so the parse is unambiguous"
-            )
-        return candidates[0][1], skipped, f"sniffed:{candidates[0][2]}"
+    direct = _try_delimiter_block(sample)
+    if direct:
+        return direct[0], skipped, direct[1]
 
-    runs = {len(re.split(r"[ \t]+", line.strip())) for line in sample}
-    if len(runs) == 1 and next(iter(runs)) >= 2:
-        return "whitespace", skipped, "sniffed:whitespace-run"
+    # Scan forward for instrument metadata headers (up to 120 lines)
+    max_scan = min(len(lines) - 2, skipped + 120)
+    for idx in range(skipped + 1, max_scan):
+        if not lines[idx].strip():
+            continue
+        window = [line for line in lines[idx:] if line.strip()][:15]
+        if len(window) < 5:
+            continue
+        found = _try_delimiter_block(window)
+        if found:
+            sep = found[0]
+            # Verify every data row after header has >= 2 numeric cells (avoids 2-col text metadata)
+            numeric_rows = 0
+            for row_line in window[1:]:
+                cells = re.split(r"[ \t]+", row_line.strip()) if sep == "whitespace" else row_line.split(sep)
+                if sum(1 for c in cells if numeric(c) is not None) >= 2:
+                    numeric_rows += 1
+            if numeric_rows == len(window) - 1:
+                return sep, idx, found[1]
+
     raise ValueError(
         "could not find a column separator that yields the same column count on every row of "
         "this TXT/DAT export; re-export it as CSV or TSV"
@@ -273,6 +304,14 @@ CHART_THEMES = {
     },
 }
 
+JOURNAL_PRESETS = {
+    "default": {"label": "默认工作台画布", "width_mm": None, "max_height_mm": None, "min_tick_pt": 5.0, "min_label_pt": 6.0},
+    "nature_1col": {"label": "Nature 单栏 (89 mm)", "width_mm": 89.0, "max_height_mm": 247.0, "min_tick_pt": 5.0, "min_label_pt": 6.0},
+    "nature_2col": {"label": "Nature 双栏 (183 mm)", "width_mm": 183.0, "max_height_mm": 247.0, "min_tick_pt": 5.0, "min_label_pt": 6.0},
+    "acs_1col": {"label": "ACS 单栏 (84 mm)", "width_mm": 84.0, "max_height_mm": 240.0, "min_tick_pt": 5.0, "min_label_pt": 6.0},
+    "acs_2col": {"label": "ACS 双栏 (178 mm)", "width_mm": 178.0, "max_height_mm": 240.0, "min_tick_pt": 5.0, "min_label_pt": 6.0},
+}
+
 
 def clamp_float(value: object, default: float, lo: float, hi: float) -> float:
     try:
@@ -371,14 +410,41 @@ def chart_style(value: object) -> dict:
             text = str(color or "").strip()
             if re.fullmatch(r"#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?", text):
                 series_colors[str(column)] = text.lower()
+    journal_preset = str(incoming.get("journal_preset") or "default").lower()
+    if journal_preset not in JOURNAL_PRESETS:
+        journal_preset = "default"
+    bands = []
+    band_ids = set()
+    raw_bands = incoming.get("bands")
+    if isinstance(raw_bands, list):
+        for entry in raw_bands[:6]:
+            if not isinstance(entry, dict):
+                continue
+            axis = str(entry.get("axis") or "x").lower()
+            if axis not in {"x", "y"}:
+                continue
+            try:
+                lo, hi = float(entry.get("min")), float(entry.get("max"))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+                continue
+            label = str(entry.get("label") or "").strip()[:60]
+            band_id = str(entry.get("id") or f"band:{len(bands) + 1}").strip()[:160]
+            if not band_id or band_id in band_ids:
+                continue
+            band_ids.add(band_id)
+            bands.append({"id": band_id, "axis": axis, "min": lo, "max": hi, "label": label})
     return {
         "theme": theme_id,
+        "journal_preset": journal_preset,
         "markers": markers,
         "show_grid": bool(incoming.get("show_grid", True)),
         "show_peaks": incoming.get("show_peaks") is True,
         "line_width": round(min(6.0, max(1.0, line_width)), 1),
         "x_range": x_range,
         "annotations": annotations,
+        "bands": bands,
         "series_colors": series_colors,
         "fig_size": fig_size,
         "spines": spines,
@@ -510,17 +576,39 @@ def svg_chart(rows: list[dict[str, str]], x_key: str, y_keys: list[str], kind: s
     x_label_y = height - 10 - max(0, len(x_label_lines) - 1) * label_size * 1.22
     pieces.append(svg_multiline(x_label_lines, left + pw / 2, x_label_y, label_size, "middle"))
     y_axis_x = max(14, 24 * scale)
-    y_fit = f' textLength="{max(20, ph-10):.2f}" lengthAdjust="spacingAndGlyphs"' if text_width(y_axis_raw, label_size) > ph - 10 else ""
+    y_compressed = text_width(y_axis_raw, label_size) > ph - 10
+    y_fit = f' textLength="{max(20, ph-10):.2f}" lengthAdjust="spacingAndGlyphs"' if y_compressed else ""
     pieces.append(f'<text x="{y_axis_x:.2f}" y="{top+ph/2:.2f}" font-size="{label_size:g}" text-anchor="middle" transform="rotate(-90 {y_axis_x:.2f} {top+ph/2:.2f})"{y_fit}>{y_axis_label}</text>')
-    # Visual overlay annotations (never derived from or applied to the data).
+    # Visual overlay bands & annotations (never derived from or applied to the data).
+    scientific_overlays = []
+    for band in style.get("bands", []):
+        if band["axis"] == "x":
+            bx1 = max(left, min(width - right, sx(band["min"])))
+            bx2 = max(left, min(width - right, sx(band["max"])))
+            in_view = not (band["max"] < xmin or band["min"] > xmax)
+            if in_view and bx2 > bx1:
+                pieces.append(f'<rect class="band" x="{bx1:.2f}" y="{top:.2f}" width="{bx2-bx1:.2f}" height="{ph:.2f}" fill="{theme["palette"][0]}" opacity="0.10"/>')
+                if band["label"]:
+                    pieces.append(f'<text class="muted" x="{(bx1+bx2)/2:.2f}" y="{top+16:.2f}" font-size="{min(12, tick_size):g}" text-anchor="middle">{esc(band["label"])}</text>')
+        else:
+            by1 = max(top, min(height - bottom, sy(band["max"])))
+            by2 = max(top, min(height - bottom, sy(band["min"])))
+            in_view = not (band["max"] < ymin or band["min"] > ymax)
+            if in_view and by2 > by1:
+                pieces.append(f'<rect class="band" x="{left:.2f}" y="{by1:.2f}" width="{pw:.2f}" height="{by2-by1:.2f}" fill="{theme["palette"][0]}" opacity="0.10"/>')
+                if band["label"]:
+                    pieces.append(f'<text class="muted" x="{width-right-8:.2f}" y="{by1+14:.2f}" font-size="{min(12, tick_size):g}" text-anchor="end">{esc(band["label"])}</text>')
+        scientific_overlays.append({"kind": "band", "id": band["id"], "axis": band["axis"], "min": band["min"], "max": band["max"], "label": band["label"], "origin": "user_specified", "in_view": in_view})
     overrides = style.get("series_colors", {})
     for note in style.get("annotations", []):
-        if note["type"] == "hline" and ymin <= note["value"] <= ymax:
+        in_view = (ymin <= note["value"] <= ymax) if note["type"] == "hline" else (xmin <= note["value"] <= xmax)
+        scientific_overlays.append({"kind": "annotation", "id": note["id"], "type": note["type"], "value": note["value"], "label": note["label"], "origin": "user_specified", "in_view": in_view})
+        if note["type"] == "hline" and in_view:
             ay = sy(note["value"])
             pieces.append(f'<line class="annotation" x1="{left}" x2="{width-right}" y1="{ay:.2f}" y2="{ay:.2f}" stroke="{theme["muted"]}" stroke-width="1.2" stroke-dasharray="7 5"/>')
             if note["label"]:
                 pieces.append(f'<text class="muted" x="{width-right-8}" y="{ay-8:.2f}" font-size="{min(13, tick_size):g}" text-anchor="end">{esc(note["label"])}</text>')
-        elif note["type"] == "vline" and xmin <= note["value"] <= xmax:
+        elif note["type"] == "vline" and in_view:
             ax = sx(note["value"])
             pieces.append(f'<line class="annotation" x1="{ax:.2f}" x2="{ax:.2f}" y1="{top}" y2="{height-bottom}" stroke="{theme["muted"]}" stroke-width="1.2" stroke-dasharray="7 5"/>')
             if note["label"]:
@@ -529,9 +617,25 @@ def svg_chart(rows: list[dict[str, str]], x_key: str, y_keys: list[str], kind: s
     # trims the drawing without touching the measurements.
     series_pieces = []
     legend_items = []
+    scientific_curves = []
     for series, key in enumerate(y_keys):
         color = overrides.get(key) or colors[series % len(colors)]
         series_points = [(x, values[series]) for x, values in points if values[series] is not None]
+        if series_points:
+            peak_x, peak_y = max(series_points, key=lambda point: point[1])
+            min_x, min_y = min(series_points, key=lambda point: point[1])
+            mean_y = sum(pt[1] for pt in series_points) / len(series_points)
+            scientific_curves.append({
+                "curve": key,
+                "point_count": len(series_points),
+                "search_range": [xmin, xmax],
+                "range_source": "x_range" if style.get("x_range") else "full_data",
+                "data_basis": "raw",
+                "peak": {"x": peak_x, "y": peak_y},
+                "min": {"x": min_x, "y": min_y},
+                "mean_y": round(mean_y, 6),
+                "status": "verified_raw",
+            })
         if kind == "bar":
             bar_width = max(3, pw / max(len(points), 1) / (len(y_keys) + 1))
             for x, value in series_points:
@@ -554,12 +658,16 @@ def svg_chart(rows: list[dict[str, str]], x_key: str, y_keys: list[str], kind: s
             series_pieces.append(f'<circle class="peak-marker" data-series="{esc(key)}" data-x="{peak_x:g}" data-y="{peak_y:g}" cx="{sx(peak_x):.2f}" cy="{sy(peak_y):.2f}" r="6" fill="{theme["background"]}" stroke="{color}" stroke-width="2.5"><title>{esc(key)}: x={peak_x:g}, y={peak_y:g}</title></circle>')
         legend_items.append((color, key))
     pieces.append(f'<g clip-path="url(#plot-clip)">' + "\n".join(series_pieces) + "</g>")
+    compressed_labels = ["y_axis"] if y_compressed else []
     if legend != "none":
         if legend == "right":
             for index, (color, key) in enumerate(legend_items):
                 ly = top + 14 + index * (label_size + 10)
                 label_space = max(30, right - 58)
-                fit = f' textLength="{label_space:.2f}" lengthAdjust="spacingAndGlyphs"' if text_width(key, label_size) > label_space else ""
+                is_comp = text_width(key, label_size) > label_space
+                if is_comp:
+                    compressed_labels.append(f"legend:{key}")
+                fit = f' textLength="{label_space:.2f}" lengthAdjust="spacingAndGlyphs"' if is_comp else ""
                 pieces += [f'<rect x="{width-right+18:.2f}" y="{ly-11:.2f}" width="13" height="13" rx="2" fill="{color}"/>', f'<text x="{width-right+38:.2f}" y="{ly:.2f}" font-size="{label_size:g}"{fit}>{esc(key)}</text>']
         else:
             legend_top = height - bottom + tick_gap + 10
@@ -569,10 +677,90 @@ def svg_chart(rows: list[dict[str, str]], x_key: str, y_keys: list[str], kind: s
                     lx = left + offset
                     ly = legend_top + row_index * legend_row_height
                     label_space = max(20, item_width - 24)
-                    fit = f' textLength="{label_space:.2f}" lengthAdjust="spacingAndGlyphs"' if text_width(key, min(15, label_size)) > label_space else ""
+                    is_comp = text_width(key, min(15, label_size)) > label_space
+                    if is_comp:
+                        compressed_labels.append(f"legend:{key}")
+                    fit = f' textLength="{label_space:.2f}" lengthAdjust="spacingAndGlyphs"' if is_comp else ""
                     pieces += [f'<rect x="{lx:.2f}" y="{ly:.2f}" width="13" height="13" rx="2" fill="{color}"/>', f'<text x="{lx+20:.2f}" y="{ly+12:.2f}" font-size="{min(15, label_size):g}"{fit}>{esc(key)}</text>']
     pieces.append("</svg>")
-    return "\n".join(pieces), {"row_count": len(points), "x_range": [xmin, xmax], "y_range": [ymin, ymax], "markers_rendered": draw_markers, "layout": {"title_lines": len(title_lines), "legend_rows": len(legend_rows), "requested_tick_count": requested_tick_count, "rendered_tick_count": tick_count, "collision_avoidance": True}}
+    # ── Layout check (column-width scaling & occlusion) ──
+    preset_id = style.get("journal_preset") or "default"
+    preset = JOURNAL_PRESETS.get(preset_id, JOURNAL_PRESETS["default"])
+    width_mm = preset["width_mm"]
+    scale_to_pt = ((width_mm / 25.4) * 72.0) / width if width_mm else 0.75
+    eff_title_pt = round(title_size * scale_to_pt, 2)
+    eff_label_pt = round(label_size * scale_to_pt, 2)
+    eff_tick_pt = round(tick_size * scale_to_pt, 2)
+    layout_issues = []
+    if width_mm:
+        if eff_tick_pt < preset["min_tick_pt"]:
+            layout_issues.append({"code": "TICK_FONT_SMALL", "severity": "warn", "message": f"缩至 {width_mm:g} mm 栏宽后刻度字号仅 {eff_tick_pt:g} pt（建议 ≥ {preset['min_tick_pt']:g} pt）"})
+        if eff_label_pt < preset["min_label_pt"]:
+            layout_issues.append({"code": "LABEL_FONT_SMALL", "severity": "warn", "message": f"缩至 {width_mm:g} mm 栏宽后轴标签字号仅 {eff_label_pt:g} pt（建议 ≥ {preset['min_label_pt']:g} pt）"})
+        scaled_h_mm = (height / width) * width_mm
+        if preset["max_height_mm"] and scaled_h_mm > preset["max_height_mm"]:
+            layout_issues.append({"code": "HEIGHT_EXCEEDS_MAX", "severity": "warn", "message": f"按比例缩放后高度 {scaled_h_mm:.1f} mm 超出期刊上限 {preset['max_height_mm']:g} mm"})
+    if len(legend_rows) > 2:
+        layout_issues.append({"code": "LEGEND_MULTILINE", "severity": "warn", "message": f"图例换行达 {len(legend_rows)} 行，建议精简名称或改放右侧"})
+    if len(title_lines) >= 3:
+        layout_issues.append({"code": "TITLE_LONG", "severity": "warn", "message": "标题已折行至 3 行，建议精简以避免遮挡或截断"})
+    if compressed_labels:
+        layout_issues.append({"code": "LABEL_COMPRESSED", "severity": "warn", "message": f"以下标签因空间不足被横向压缩：{', '.join(compressed_labels[:4])}"})
+    layout_check = {
+        "preset": preset_id,
+        "preset_label": preset["label"],
+        "target_width_mm": width_mm,
+        "scale_to_pt": round(scale_to_pt, 4),
+        "effective_pt": {"title": eff_title_pt, "label": eff_label_pt, "tick": eff_tick_pt},
+        "compressed_labels": compressed_labels,
+        "status": "warn" if layout_issues else "pass",
+        "issues": layout_issues,
+    }
+    # ── Scientific check (provenance & numeric claim binding) ──
+    claims = []
+    for match in re.finditer(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)\s*(nm|min|s|mAU|AU|eV|°|deg|cm-1|cm⁻¹|%|mg/ml|mg/mL)?", title):
+        val_str, unit = match.group(1), match.group(2) or ""
+        try:
+            val = float(val_str)
+        except ValueError:
+            continue
+        bound = None
+        for ov in scientific_overlays:
+            if ov["kind"] == "annotation" and abs(ov["value"] - val) <= max(1e-6, abs(val) * 0.005):
+                bound = {"status": "user_specified", "source": f"参考线 {ov['id']}"}
+                break
+            if ov["kind"] == "band" and ov["min"] <= val <= ov["max"]:
+                bound = {"status": "user_specified", "source": f"指定区间 {ov['min']:g}–{ov['max']:g}"}
+                break
+        if not bound:
+            for c in scientific_curves:
+                if abs(c["peak"]["x"] - val) <= max(1e-6, abs(val) * 0.005) or abs(c["peak"]["y"] - val) <= max(1e-6, abs(val) * 0.005):
+                    bound = {"status": "verified_raw", "source": f"曲线 {c['curve']} 峰值 (原始数据, 区间 [{xmin:g}, {xmax:g}])"}
+                    break
+        claims.append({
+            "text": f"{val_str}{(' ' + unit) if unit else ''}".strip(),
+            "value": val,
+            "unit": unit or None,
+            "status": bound["status"] if bound else "unverified",
+            "binding": bound["source"] if bound else "未绑定到已绘制曲线或用户指定参考线",
+        })
+    scientific_check = {
+        "data_basis": "raw",
+        "search_range": [xmin, xmax],
+        "range_source": "x_range" if style.get("x_range") else "full_data",
+        "curves": scientific_curves,
+        "overlays": scientific_overlays,
+        "claims": claims,
+    }
+    return "\n".join(pieces), {
+        "row_count": len(points),
+        "x_range": [xmin, xmax],
+        "y_range": [ymin, ymax],
+        "markers_rendered": draw_markers,
+        "layout": {"title_lines": len(title_lines), "legend_rows": len(legend_rows), "requested_tick_count": requested_tick_count, "rendered_tick_count": tick_count, "collision_avoidance": True},
+        "layout_check": layout_check,
+        "scientific_check": scientific_check,
+    }
 
 
 def main() -> int:
