@@ -77,7 +77,7 @@ describe("native 织研者 embed: the shipped files", () => {
     assert.match(main, /throw new Error\(schRuntimeExplain\(error\d*\)\);/);
     assert.match(main, /id: "diagnose-runtime", name: "诊断本机运行时"/);
     assert.match(main, /renderManualCaptureReport\(container, report\)/);
-    assert.match(main, /entry\.lastAttempt = \{ status: \w+, reason:/);
+    assert.match(main, /entry\.lastAttempt = \{ status(?:: \w+)?, reason:/);
     assert.ok(!/this\.data\.mineru(Token|Config)/.test(main), "token must not be written into plugin data");
     assert.match(main, /this\.scheduleMineruOcr\(absolute\)/);
     assert.match(main, /let pdfCandidateUrls = explicitPdf\.length \? \[\.\.\.explicitPdf\] : \[pdfPageUrl\];/);

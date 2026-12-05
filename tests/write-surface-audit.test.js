@@ -9,20 +9,20 @@ const { scanProductionWrites } = require("../tools/write-surface-audit");
 // `node tools/write-surface-audit.js`, identify every changed site in the
 // write-path matrix, then replace the digest and counts together. The review
 // authorizing this candidate fingerprint is:
-// docs/audits/release-3.0.7.md
+// docs/audits/release-3.0.8.md
 const APPROVED = Object.freeze({
-  digest: "1b860277430835c5754be2c7b90c043ee5c4d43f591d631a6aa30b4f7c627704",
-  count: 643,
-  by_surface: {
+  "digest": "b9974222edae5825d2b870c0391c4bed9bc0566af69a75467c1d4f33006cfc3a",
+  "count": 629,
+  "by_surface": {
     "agent-ui-state": 40,
     "bridge-runtime": 95,
     "skill-runtime": 46,
-    "generated-main": 180,
-    "domain-and-maintenance-tools": 130,
-    "native-weaver-vendor": 15,
+    "generated-main": 162,
     "gated-build-source": 134,
-    "build-tooling": 3,
-  },
+    "domain-and-maintenance-tools": 135,
+    "native-weaver-vendor": 15,
+    "build-tooling": 2
+  }
 });
 
 describe("production persistence-surface inventory", () => {

@@ -25,4 +25,3 @@ python3 tools/build-macos-runtime.py --node-archive /path/to/node.tar.gz --pytho
 ```sh
 node tools/verify-macos-runtime.js /path/to/scholarium-runtime-manifest-3.0.8-mac.1-darwin-arm64.json
 ```
-
