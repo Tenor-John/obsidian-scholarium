@@ -195,6 +195,9 @@ assert.throws(() => rel.writeRelationToFile(idea3Path, {
 // 6c. 确认期间文件被修改 → 拒绝写入
 const staleMtime = fs.statSync(idea3Path).mtimeMs;
 fs.writeFileSync(idea3Path, fs.readFileSync(idea3Path, "utf8") + "\n外部修改。\n", "utf8");
+// Consecutive writes can fall within the guard's 1 ms tolerance on Windows.
+const editedAt = new Date(staleMtime + 2000);
+fs.utimesSync(idea3Path, editedAt, editedAt);
 assert.throws(() => rel.writeRelationToFile(idea3Path, {
   target_uid: EXP_UID, relation: "supports", note: "n", evidence: "e",
 }, { expectedMtimeMs: staleMtime }), /被修改/);
