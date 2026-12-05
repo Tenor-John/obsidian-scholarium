@@ -99,7 +99,7 @@ function sha256File(file) {
  * 装配 core staging。返回 { files, missing, notes, licenses, counts }；
  * missing 非空时调用方必须视为失败（CLI 直接非零退出）。
  */
-function assembleCore({ baseline, nodeDist, pythonEmbed, licensesDir, out }) {
+function assembleCore({ baseline, nodeDist, pythonEmbed, licensesDir, out, platform = process.platform }) {
   const missing = [];
   const notes = [];
   fs.rmSync(out, { recursive: true, force: true });
@@ -116,7 +116,9 @@ function assembleCore({ baseline, nodeDist, pythonEmbed, licensesDir, out }) {
     missing.push("bridge 启动器 agent-canvas-demo/start-local.js");
   }
   copyFile(path.join(demo, "package.json"), path.join(demoOut, "package.json"));
-  const nm = copyTree(path.join(demo, "node_modules"), path.join(demoOut, "node_modules"));
+  const nm = copyTree(path.join(demo, "node_modules"), path.join(demoOut, "node_modules"), {
+    filter: (rel) => !rel.startsWith(".bin/") && rel !== ".package-lock.json",
+  });
   if (nm.missing.length) {
     notes.push("未找到 node_modules：Bridge 的 Node 技能不可用；发布前必须在基线执行完整 npm ci（Playwright 虽声明为 devDependency，却是 paper-downloader 的运行时依赖，不得 --omit=dev）");
   }
@@ -164,26 +166,32 @@ function assembleCore({ baseline, nodeDist, pythonEmbed, licensesDir, out }) {
 
   /* 4. 仓库根 tools/（bridge/skills 经 ../../tools 引用，缺了 Bridge 起不来） */
   const tools = copyTree(path.join(baseline, "tools"), path.join(out, "tools"), {
-    filter: (rel) => /\.(js|py)$/.test(rel),
+    filter: (rel) => /\.(js|py)$/.test(rel) && !["build-macos-runtime.py", "verify-macos-runtime.js"].includes(rel),
   });
   if (tools.missing.length) missing.push("tools/（Bridge 的 ../../tools 依赖）");
 
   /* 5. 解释器 */
-  const nodeExe = process.platform === "win32" ? "node.exe" : path.join("bin", "node");
+  const windows = platform.startsWith("win32");
+  const nodeExe = windows ? "node.exe" : path.join("bin", "node");
+  const pythonExe = windows ? "python.exe" : path.join("bin", "python3");
   if (nodeDist && fs.existsSync(path.join(nodeDist, nodeExe))) {
     copyTree(nodeDist, path.join(out, "runtime", "node"));
   } else {
-    missing.push("Node 运行时（--node-dist 指向官方 zip 解压目录，需含 node.exe）");
+    missing.push("Node 运行时（--node-dist 缺少目标平台的 Node 可执行文件）");
   }
-  if (pythonEmbed && fs.existsSync(path.join(pythonEmbed, "python.exe"))) {
+  if (pythonEmbed && fs.existsSync(path.join(pythonEmbed, pythonExe))) {
     copyTree(pythonEmbed, path.join(out, "runtime", "python"));
   } else {
-    missing.push("Python embeddable（--python-embed 指向解压目录，需含 python.exe）");
+    missing.push("Python 运行时（--python-embed 缺少目标平台的 Python 可执行文件）");
   }
 
-  /* 6. ketcher（排在 sidecar 之后） */
-  if (!copyFile(path.join(baseline, "ketcher.js"), path.join(out, "ketcher", "ketcher.js"))) missing.push("ketcher.js");
-  if (!copyFile(path.join(baseline, "ketcher.css"), path.join(out, "ketcher", "ketcher.css"))) missing.push("ketcher.css");
+  // Legacy packs include Ketcher; the Apple Silicon build uses SMILES cards.
+  const includeKetcher = platform !== "darwin-arm64";
+  if (includeKetcher) {
+    if (!copyFile(path.join(baseline, "ketcher.js"), path.join(out, "ketcher", "ketcher.js"))) missing.push("ketcher.js");
+    if (!copyFile(path.join(baseline, "ketcher.css"), path.join(out, "ketcher", "ketcher.css"))) missing.push("ketcher.css");
+
+  }
 
   /* 7. C6：许可证集合——缺一即失败，不允许裁剪 */
   const REQUIRED_LICENSES = [
@@ -196,6 +204,7 @@ function assembleCore({ baseline, nodeDist, pythonEmbed, licensesDir, out }) {
   const licDir = licensesDir || path.join(__dirname, "runtime-licenses");
   const licenses = [];
   for (const [file, label] of REQUIRED_LICENSES) {
+    if (!includeKetcher && file.startsWith("ketcher.")) continue;
     const src = path.join(licDir, file);
     if (!fs.existsSync(src) || fs.statSync(src).size < 200) {
       missing.push(`许可证缺失或过短: ${file}（${label}）——C6 不可裁剪，缺了不得发布`);
@@ -238,6 +247,7 @@ if (require.main === module) {
     pythonEmbed: args["python-embed"] && path.resolve(args["python-embed"]),
     licensesDir: args.licenses && path.resolve(args.licenses),
     out: path.resolve(args.out),
+    platform: args.platform,
   });
   console.log(`装配: bridge=${r.counts.bridge} sidecar=${r.counts.sidecar} skills=${r.counts.skills} tools=${r.counts.tools}，共 ${r.files.length} 个文件`);
   for (const n of r.notes) console.log(`注意: ${n}`);

@@ -40,16 +40,9 @@ const common = {
 	charset: "utf8",
 	logLevel: "info",
 	loader: {
-		// Ketcher's stylesheet is embedded as text and installed by its runtime
-		// module. No additional release assets or runtime style requests are needed.
 		".css": "text",
 		".less": "text",
 		".py": "text",
-	},
-	alias: {
-		// The full paper package includes PaperScript's runtime compiler. Ketcher
-		// only needs paper-core; this removes the compiler instead of disguising it.
-		paper: "paper/dist/paper-core.js",
 	},
 	define: {
 		"process.env.NODE_ENV": prod ? '"production"' : '"development"',

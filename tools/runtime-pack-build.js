@@ -6,7 +6,7 @@
  *   scholarium-runtime-<pack>-<version>-<platform>.tar.gz   确定性 ustar+gzip
  *   scholarium-runtime-manifest-<version>.json              每包 sha256+size
  *
- * 确定性保证：条目按路径排序、mtime 归零、mode 固定（目录 0755 / 文件 0644）、
+ * 确定性保证：条目按路径排序、mtime 归零、mode 固定（目录与 macOS 解释器 0755 / 其他文件 0644）、
  * gzip mtime 字段归零。同一输入目录两次构建逐字节一致（对齐 Agent B
  * 「两个干净目录逐字一致产物」的发布要求）。
  *
@@ -53,13 +53,13 @@ function splitName(rel) {
   throw new Error(`路径过长，无法放入 ustar 头: ${rel}`);
 }
 
-function tarHeader(rel, { type, size }) {
+function tarHeader(rel, { type, size, mode }) {
   const { prefix, name } = splitName(rel);
   const h = Buffer.alloc(512);
   let off = 0;
   const put = (buf) => { buf.copy(h, off); off += buf.length; };
   put(field(name, 100));
-  put(octal(type === "5" ? 0o755 : 0o644, 8));   // mode
+  put(octal(mode, 8));   // mode
   put(octal(0, 8));                                // uid
   put(octal(0, 8));                                // gid
   put(octal(size, 12));                            // size
@@ -81,7 +81,7 @@ function tarHeader(rel, { type, size }) {
 }
 
 /** 目录 → 确定性 tar Buffer。条目为相对路径，统一 '/' 分隔。 */
-function buildTar(sourceDir) {
+function buildTar(sourceDir, { platform } = {}) {
   const entries = [];
   (function walk(dir, rel) {
     for (const name of fs.readdirSync(dir).sort()) {
@@ -96,7 +96,8 @@ function buildTar(sourceDir) {
   entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   const chunks = [];
   for (const e of entries) {
-    chunks.push(tarHeader(e.rel, { type: e.type, size: e.size || 0 }));
+    const executable = platform === "darwin-arm64" && ["runtime/node/bin/node", "runtime/python/bin/python3", "runtime/python/bin/python3.12"].includes(e.rel);
+    chunks.push(tarHeader(e.rel, { type: e.type, size: e.size || 0, mode: e.type === "5" || executable ? 0o755 : 0o644 }));
     if (e.type === "0") {
       const data = fs.readFileSync(e.abs);
       chunks.push(data);
@@ -131,7 +132,7 @@ function buildPack({ name, version, platform, from, out, manifestPath }) {
   fs.mkdirSync(out, { recursive: true });
 
   const fileName = `scholarium-runtime-${name}-${version}-${platform}.tar.gz`;
-  const tar = buildTar(from);
+  const tar = buildTar(from, { platform });
   // zlib 的 gzip 头固定写 MTIME=0（无选项可改），配合上面的确定性 tar，
   // 整体输出逐字节可复现。
   const gz = zlib.gzipSync(tar, { level: 9 });

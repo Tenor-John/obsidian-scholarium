@@ -220,7 +220,8 @@ function proxyBridge(req, res, url) {
     // the query-refinement loop is not reported as a mysterious failure while
     // its real-record sampling is still running upstream.
     const isLongBridgeRequest = /^\/v1\/(?:skills\/run|skill-runs|tasks|literature\/search)(?:\/|$)/.test(bridgePath);
-    const timeout = isLongBridgeRequest ? LONG_BRIDGE_TIMEOUT_MS : SHORT_BRIDGE_TIMEOUT_MS;
+    const isAgentProbe = url.pathname === "/bridge/v1/agents/environment";
+    const timeout = isAgentProbe ? 120_000 : isLongBridgeRequest ? LONG_BRIDGE_TIMEOUT_MS : SHORT_BRIDGE_TIMEOUT_MS;
     const upstream = http.request({ host: HOST, port: actualBridgePort, path: bridgePath, method: req.method, headers, timeout }, (upstreamResponse) => {
       res.writeHead(upstreamResponse.statusCode || 502, { ...upstreamResponse.headers, ...cors });
       upstreamResponse.pipe(res);

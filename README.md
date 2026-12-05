@@ -2,6 +2,12 @@
 
 Scholarium is a local-first research workspace for Obsidian. It combines literature management, AI-assisted research workflows, notes, experiment records, and the Research Weaver panel.
 
+## 3.0.8 — smaller download and Apple Silicon Bridge
+
+Scholarium uses SMILES and reaction SMILES to edit chemistry cards. Existing cards can still display saved previews and retain their stored structure data when only the title changes. The plugin no longer bundles Ketcher.
+
+On an Apple Silicon Mac running native desktop Obsidian, open Research Weaver and connect the local runtime. The plugin downloads the matching runtime from the 3.0.8 release and validates its SHA-256 before installing it. See the [Apple Silicon guide](docs/apple-silicon-test-install.md) for offline installation.
+
 ## 3.0.7 — Weaver and workbook workflows
 
 The Research Weaver adds conversation question cards, CLI selection and diagnostics, and scoped repository editing with a compatible local Agent. Spreadsheet items can be opened in the plotting workbench, split by sheet, or exported as normalized CSV. Literature search, the batch download queue, and download history are accessible from the same workbench.
@@ -56,6 +62,8 @@ Optional features may contact external services only when configured or used. Cr
 
 ## Source and development
 
+The plugin uses SMILES and reaction SMILES for editing chemical structure cards. Existing cards retain their saved structure data when only the title changes.
+
 Use the release pipeline below rather than repacking an installed artifact:
 
 ```powershell
@@ -64,7 +72,7 @@ npm test
 npm run build:release
 ```
 
-`build:release` type-checks the source, bundles Ketcher and its styles statically, embeds the reviewed runtime assets, checks for dynamic script/code-generation constructs, and validates JavaScript syntax. Candidate hashes are meaningful only for the three files produced together by this command; see the candidate audit for the actual reproducibility result.
+`build:release` type-checks the source, bundles the plugin, embeds the reviewed runtime assets, checks for dynamic script/code-generation constructs, and validates JavaScript syntax. Candidate hashes are meaningful only for the three files produced together by this command; see the candidate audit for the actual reproducibility result.
 
 Before contributing, review `.gitignore` and ensure no local configuration, Vault content, downloaded literature, browser storage, tokens, or institutional cookies are staged.
 

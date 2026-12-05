@@ -73,7 +73,11 @@ const CONFIG_ROOT = ROOT.replaceAll('\\', '/');
 const PORTABLE_VAULT_ROOT = process.env.AGENT_WEAVER_VAULT_ROOT
   ? path.resolve(process.env.AGENT_WEAVER_VAULT_ROOT)
   : null;
-const NPM_CODEX_ENTRY = path.join(process.env.APPDATA || path.join(process.env.USERPROFILE, 'AppData', 'Roaming'), 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+const NPM_CODEX_ENTRY = process.platform === "win32"
+  ? path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "npm", "node_modules", "@openai", "codex", "bin", "codex.js")
+  : null;
+const CODEX_COMMAND = NPM_CODEX_ENTRY ? process.execPath : "codex";
+const CODEX_PREFIX = NPM_CODEX_ENTRY ? [NPM_CODEX_ENTRY] : [];
 const AGENT_DETECT_SCRIPT = path.join(ROOT, '..', 'tools', 'agent-detect.js');
 const AGENT_ENV_SCRIPT = path.join(ROOT, '..', 'tools', 'agent-env.js');
 let autoDetectionPending = false;
@@ -322,7 +326,7 @@ function loadConfig() {
     // rule as allowExecution/scholarium above: no adapter gets write-capable process
     // access just because it's listed here.
     adapters: {
-      codex: { command: process.execPath, args: [NPM_CODEX_ENTRY, 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--json', '-'], sandboxed: true, promptTransport: 'stdin' },
+      codex: { command: CODEX_COMMAND, args: [...CODEX_PREFIX, 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--json', '-'], sandboxed: true, promptTransport: 'stdin' },
       // --permission-mode plan was tried first and rejected: against the real claude.exe on
       // this machine it hangs indefinitely in non-interactive -p mode (no TTY to approve the
       // plan-to-execution transition), and start()/spawn() below has no process timeout, so a
@@ -383,7 +387,7 @@ function loadConfig() {
       // 覆盖列表（fetch_and_attach_pdf 没有 Write）。若类别未声明，回退到
       // defaultTools。改动 args 或 defaultTools 都会使上次 probe 失效（hash 门）。
       'claude-full': { command: 'claude', args: ['-p', '--output-format', 'json', '--allowedTools', '{{tools}}', '--strict-mcp-config'], permission: 'full', sandbox: 'none', defaultTools: ['Read', 'Write', 'Glob', 'Grep', 'WebFetch'], promptTransport: 'stdin' },
-      'codex-full': { command: process.execPath, args: [NPM_CODEX_ENTRY, 'exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--json', '-'], permission: 'full', sandbox: 'workspace-write', promptTransport: 'stdin' },
+      'codex-full': { command: CODEX_COMMAND, args: [...CODEX_PREFIX, 'exec', '--sandbox', 'workspace-write', '--skip-git-repo-check', '--json', '-'], permission: 'full', sandbox: 'workspace-write', promptTransport: 'stdin' },
       'opencode-full': { command: 'opencode', args: ['run'], permission: 'full', sandbox: 'none', promptTransport: 'stdin' }
     }
   };
@@ -2215,13 +2219,10 @@ let cachedPython = null;
 function resolvePython() {
   if (cachedPython === undefined) return cachedPython; // resolution already failed once this run
   if (cachedPython) return cachedPython;
-  // Prefer the bundled runtime Python directly before invoking where.exe across Windows PATH.
-  if (process.platform === 'win32') {
-    const bundled = path.resolve(ROOT, '..', 'runtime', 'python', 'python.exe');
-    if (fs.existsSync(bundled)) {
-      cachedPython = { executable: bundled, prefixArgs: [] };
-      return cachedPython;
-    }
+  const bundled = path.resolve(ROOT, "..", "runtime", "python", process.platform === "win32" ? "python.exe" : "bin/python3");
+  if (fs.existsSync(bundled)) {
+    cachedPython = { executable: bundled, prefixArgs: [] };
+    return cachedPython;
   }
   const candidates = [];
   const addCandidate = (candidate) => {

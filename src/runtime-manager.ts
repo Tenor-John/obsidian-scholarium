@@ -22,13 +22,21 @@ var SCH_RUNTIME_RELEASES = Object.freeze({
     manifestUrl: "https://github.com/Tenor-John/scholarium-research_weaver/releases/download/2.0.9/scholarium-runtime-manifest-2.0.9-preview.4-linux-x64.json",
     manifestSha256: "d0c4056fa323038920c04daaed70b40fe4ad354b2689c9076965c02ce0419104",
   }),
+  "darwin-arm64": Object.freeze({
+    version: "3.0.8-mac.1",
+    platform: "darwin-arm64",
+    manifestFile: "scholarium-runtime-manifest-3.0.8-mac.1-darwin-arm64.json",
+    coreFile: "scholarium-runtime-core-3.0.8-mac.1-darwin-arm64.tar.gz",
+    manifestUrl: "https://github.com/Tenor-John/obsidian-scholarium/releases/download/3.0.8/scholarium-runtime-manifest-3.0.8-mac.1-darwin-arm64.json",
+    manifestSha256: "2363e2c8d9c70184c69b95cc3f37c4ff305902aab94e46132881ad6958f56e32",
+  }),
 });
 function schRuntimeReleaseFor(platform = process.platform, arch = process.arch) {
   return SCH_RUNTIME_RELEASES[`${platform}-${arch}`] || null;
 }
 function schRuntimeRequiredRelease() {
   const release = schRuntimeReleaseFor();
-  if (!release) throw new Error(`Scholarium runtime 尚不支持 ${process.platform}-${process.arch}；当前支持 win32-x64、linux-x64。`);
+  if (!release) throw new Error(`Scholarium runtime 尚不支持 ${process.platform}-${process.arch}；当前支持 ${Object.keys(SCH_RUNTIME_RELEASES).join("、")}。`);
   return release;
 }
 var SCH_RUNTIME_RELEASE = schRuntimeReleaseFor();
@@ -60,14 +68,16 @@ function schRuntimeDiagnose() {
   const release = schRuntimeReleaseFor();
   if (!release) {
     out.problems.push(`当前平台 ${process.platform}-${process.arch} 尚无 Scholarium 运行时。`);
-    out.fixes.push("当前支持 Windows x64 与 Linux x64；其他架构需要对应的签名发布包。");
+    out.fixes.push("当前支持 " + Object.keys(SCH_RUNTIME_RELEASES).join("、") + "。");
     return out;
   }
   let stat = null;
   try { stat = fs.lstatSync(root); } catch (_) { /* absent */ }
   if (!stat) {
     out.problems.push(`运行时目录不存在：${root}`);
-    out.fixes.push("在织研者点“连接运行时”，插件会从 GitHub Release 自动下载并安装运行时（需要能访问 GitHub；会使用系统代理设置）。");
+    out.fixes.push(release.manifestUrl
+      ? "在织研者点“连接运行时”，插件会从 GitHub Release 自动下载并安装运行时。"
+      : schRuntimeOfflineSteps(root));
     return out;
   }
   if (stat.isSymbolicLink()) {
@@ -120,9 +130,10 @@ function schRuntimeLaunchSpecUnchecked() {
 /** 离线安装要放的文件（从 Release 页面下载，文件名和内容都不要改）。 */
 function schRuntimeOfflineSteps(root) {
   const release = schRuntimeRequiredRelease();
-  const releasePage = release.manifestUrl.replace(/\/download\/([^/]+)\/[^/]+$/, "/tag/$1");
+  const releasePage = release.manifestUrl?.replace(/\/download\/([^/]+)\/[^/]+$/, "/tag/$1");
   const incoming = root ? require("node:path").join(root, "incoming") : "运行时目录下的 incoming 文件夹";
-  return "离线安装：在能访问 GitHub 的电脑打开 " + releasePage + "，下载 " + release.manifestFile + " 和 " + release.coreFile + "，原样放进 " + incoming + "，再点“连接运行时”。";
+  const download = releasePage ? "从 " + releasePage + " 下载 " : "使用测试包中的 ";
+  return "离线安装：" + download + release.manifestFile + " 和 " + release.coreFile + "，原样放进 " + incoming + "，再点“连接运行时”。";
 }
 
 /** 下载失败分几种，各有各的修法；不再一律说“网络连不上”。 */
@@ -286,14 +297,16 @@ async function schEnsureRuntimeInstalled(plugin, onProgress) {
         // 包再按清单逐个校验。
         const digest = require("node:crypto").createHash("sha256").update(fs.readFileSync(incomingManifest)).digest("hex");
         if (digest !== release.manifestSha256) {
-          throw new Error(`离线安装清单与插件要求的版本不符（${path.basename(incomingManifest)} 的 SHA-256 是 ${digest}，需要 ${release.manifestSha256}）。请从 2.0.9 Release 页面重新下载 ${release.manifestFile}，不要修改它的内容。`);
+          throw new Error(`离线安装清单与插件要求的版本不符（${path.basename(incomingManifest)} 的 SHA-256 是 ${digest}，需要 ${release.manifestSha256}）。请使用此插件构建配套的 ${release.manifestFile}，不要修改它的内容。`);
         }
         await schRuntimeBootstrap.installFromIncoming(root, { manifestPath: incomingManifest });
       } else {
+        if (!release.manifestUrl) throw new Error(schRuntimeOfflineSteps(root));
         await schRuntimeBootstrap.install({
           rootDir: root,
           manifestUrl: release.manifestUrl,
           manifestSha256: release.manifestSha256,
+          resolvePackUrl: (pack) => pack.url || new URL(pack.file, release.manifestUrl).href,
           fetchImpl: schRuntimeFetch,
           onProgress,
         });
@@ -323,10 +336,13 @@ async function schSpawnLocalRuntime(plugin, ports, onProgress) {
   ports.bridgePort = 0;
   schRuntimePortsByScope.set(ports.scope, ports);
   const base = plugin.app.vault.adapter.getBasePath?.();
-  const pathParts = [spec.pythonDir, path.dirname(spec.nodeExe), nodeProcess.env.PATH].filter(Boolean);
+  const pythonBin = nodeProcess.platform === "win32" ? spec.pythonDir : path.join(spec.pythonDir, "bin");
+  const pathParts = [pythonBin, path.dirname(spec.nodeExe), nodeProcess.env.PATH];
+  // Finder-launched Obsidian may not inherit the login shell PATH.
+  if (nodeProcess.platform === "darwin") pathParts.push("/opt/homebrew/bin", "/usr/local/bin");
   const env = {
     ...nodeProcess.env,
-    PATH: pathParts.join(path.delimiter),
+    PATH: pathParts.filter(Boolean).join(path.delimiter),
     AGENT_CANVAS_PORT: "0",
     AGENT_BRIDGE_PORT: "0",
     AGENT_WEAVER_VAULT_ROOT: String(base || ""),
@@ -501,7 +517,7 @@ function schVaultBridgePorts(app) {
 
 /* 研究推演室的 Bridge 地址：本 Vault runtime 回报的 canvas 端口上的 /bridge
  * 代理。端口是随机分配的，所以每次按回报解析；没有回报或探活失败时启动并
- * 等待本 Vault 的 runtime（与素材库、Ketcher 同一条路径），不退回任何固定端口。 */
+ * 等待本 Vault 的 runtime（与素材库同一条路径），不退回任何固定端口。 */
 const schDeductionBridgeChecked = new Map();
 async function schDeductionBridgeBase(host) {
   const plugin = host && (host.plugin || host);

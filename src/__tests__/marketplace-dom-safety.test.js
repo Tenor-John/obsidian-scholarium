@@ -9,7 +9,7 @@ test('marketplace rendering paths do not assign untrusted HTML or create style e
   assert.doesNotMatch(text,/\.innerHTML\s*=/,name);
   assert.match(text,/sanitizeHTMLToDom/,name);
  }
- for(const name of ['src/material-plotting.ts','src/chem/ketcher-runtime.tsx']) {
+ for(const name of ['src/material-plotting.ts','src/chem/chem-editor-modal.ts']) {
   const text=fs.readFileSync(path.join(root,name),'utf8');
   assert.doesNotMatch(text,/createElement\s*\(\s*["\x27]style["\x27]/,name);
  }

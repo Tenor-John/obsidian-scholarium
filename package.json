@@ -1,12 +1,12 @@
 {
 	"name": "obsidian-scholarium",
-	"version": "3.0.7",
+	"version": "3.0.8",
 	"description": "A scholarly electronic lab notebook plugin for Obsidian",
 	"main": "main.js",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
 		"build:base": "node scripts/check-style-scope.mjs && node scripts/check-marketplace-styles.mjs && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-		"build": "npm run build:base && node tools/embed-runtime-bootstrap.js && node tools/embed-native-weaver.js && node scripts/embed-ketcher-styles.mjs && node tools/embed-logo.js && node scripts/check-release-bundle.mjs && node --check main.js",
+		"build": "npm run build:base && node tools/embed-runtime-bootstrap.js && node tools/embed-native-weaver.js && node tools/embed-logo.js && node scripts/check-release-bundle.mjs && node --check main.js",
 		"build:release": "npm run build",
 		"check:styles": "node scripts/check-style-scope.mjs",
 		"test": "node scripts/run-source-tests.cjs",
@@ -18,8 +18,6 @@
 	"devDependencies": {
 		"@eslint/js": "9.30.1",
 		"@types/node": "^16.11.6",
-		"@types/react": "18.3.28",
-		"@types/react-dom": "18.3.7",
 		"esbuild": "^0.28.1",
 		"eslint-plugin-obsidianmd": "^0.3.0",
 		"globals": "14.0.0",
@@ -30,12 +28,7 @@
 	},
 	"dependencies": {
 		"@mozilla/readability": "^0.6.0",
-		"ketcher-core": "3.18.0",
-		"ketcher-react": "3.18.0",
-		"ketcher-standalone": "3.18.0",
 		"obsidian": "latest",
-		"react": "18.3.1",
-		"react-dom": "18.3.1",
 		"smiles-drawer": "^2.2.1",
 		"turndown": "^7.2.4",
 		"turndown-plugin-gfm": "^1.0.2"

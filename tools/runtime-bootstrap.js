@@ -133,6 +133,9 @@ function extractTar(tar, destDir) {
     } else if (type === "0" || type === "\0") {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, tar.subarray(off, off + size));
+      if (process.platform !== "win32" && (parseOctal(header, 100, 8) & 0o111)) {
+        fs.chmodSync(target, 0o755);
+      }
     } else if (type === "1" || type === "2") {
       throw new Error(`运行时包不允许链接条目: ${rel}`);
     } else {

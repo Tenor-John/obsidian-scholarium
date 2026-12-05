@@ -211,7 +211,7 @@ function renderChemBlock(plugin: ChemELNPlugin, source: string, el: HTMLElement,
         body.empty();
         const empty = body.createDiv({ cls: 'sch-chem-empty' });
         empty.createEl('div', { text: '暂无预览' });
-        empty.createEl('span', { text: '选择编辑，用 Ketcher 画出结构或反应式。' });
+        empty.createEl('span', { text: '选择编辑，输入 SMILES 或反应 SMILES。' });
     }
 
     const footer = el.createDiv({ cls: 'sch-chem-footer' });
