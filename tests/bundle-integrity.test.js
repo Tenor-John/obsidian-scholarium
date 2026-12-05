@@ -8,6 +8,7 @@
 const { source, describe, it, assert } = require("./harness");
 const { execFileSync } = require("child_process");
 const path = require("path");
+const ts = require("typescript");
 
 describe("bundle integrity", () => {
   it("parses as valid JavaScript", () => {
@@ -31,39 +32,26 @@ describe("bundle integrity", () => {
   });
 
   it("keeps every class method name unique within each class body", () => {
-    const KEYWORDS = new Set([
-      "if", "for", "while", "switch", "catch", "return", "function",
-      "typeof", "do", "else", "try", "new", "delete", "in", "of", "await",
-    ]);
-    const src = source();
+    const tree = ts.createSourceFile("main.js", source(), ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
     const dups = [];
-    // brace-match each `class {` body rather than guessing where it ends
-    for (const m of src.matchAll(/\bclass\s*(?:[A-Za-z_$][\w$]*\s*)?\{/g)) {
-      let depth = 0,
-        j = src.indexOf("{", m.index),
-        end = -1;
-      for (let k = j; k < src.length; k++) {
-        if (src[k] === "{") depth++;
-        else if (src[k] === "}") {
-          depth--;
-          if (depth === 0) {
-            end = k;
-            break;
-          }
+    function inspect(node) {
+      if (ts.isClassLike(node)) {
+        const names = new Set();
+        for (const member of node.members) {
+          if (!ts.isMethodDeclaration(member) && !ts.isConstructorDeclaration(member)) continue;
+          const name = ts.isConstructorDeclaration(member) ? "constructor"
+            : ts.isComputedPropertyName(member.name) ? undefined : member.name.text;
+          if (name === undefined) continue;
+          const isStatic = member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.StaticKeyword);
+          const key = isStatic ? `static ${name}` : name;
+          if (names.has(key)) dups.push(`${node.name?.text || "(anonymous)" }.${key}`);
+          names.add(key);
         }
       }
-      if (end < 0) continue;
-      const bodyText = src.slice(j + 1, end);
-      // only members at the class's own indentation level
-      const names = new Map();
-      for (const d of bodyText.matchAll(/^\s{4}(?:async\s+)?([a-zA-Z_$][\w$]*)\s*\([^)]*\)\s*\{/gm)) {
-        const n = d[1];
-        if (KEYWORDS.has(n) || n === "constructor") continue;
-        names.set(n, (names.get(n) || 0) + 1);
-      }
-      for (const [n, c] of names) if (c > 1) dups.push(n);
+      ts.forEachChild(node, inspect);
     }
-    assert.deepEq([...new Set(dups)], [], "a duplicated method silently wins last");
+    inspect(tree);
+    assert.deepEq(dups, [], "a duplicated method silently wins last");
   });
 
   it("declares the identifiers the newer features rely on", () => {

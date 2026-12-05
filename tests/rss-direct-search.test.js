@@ -22,8 +22,9 @@ describe("RssFeedBoard direct-open & literature search (bundle)", () => {
     // 文献中心二级导航始终渲染；检索/直开浏览器只在 search 子面板连线，
     // 下载队列只在 pipeline 子面板连线，订阅流面板保持纯粹。
     assert.match(bundle, /this\.renderHubTabs\(\w+\);/);
-    assert.match(bundle, /this\.hubTab === "search"[\s\S]{0,300}this\.renderDirectOpenBar\(\w+\),\s*this\.renderSearchResults\(\w+\),\s*this\.renderDirectViewer\(\w+\);/);
-    assert.match(bundle, /this\.hubTab === "pipeline"[\s\S]{0,300}this\.renderPipelineTab\(\w+\)/);
+    assert.match(bundle, /this\.hubTab === "search"[\s\S]{0,220}this\.renderLiteratureWorkbench\(\w+\)/);
+    assert.match(bundle, /this\.renderDirectOpenBar\(sections\.search\);\s*this\.renderDirectViewer\(sections\.search\);\s*this\.renderSearchResults\(sections\.search\);/);
+    assert.match(bundle, /this\.renderPipelineTab\(sections\.queue\);/);
     assert.match(bundle, /this\.hubTab === "zotero"[\s\S]{0,300}this\.renderZoteroTab\(\w+\)/);
   });
   it("constructor initializes the direct/search state", () => {
@@ -62,7 +63,7 @@ describe("RssFeedBoard direct-open & literature search (bundle)", () => {
   it("persists the active hub tab and search download target", () => {
     assert.match(bundle, /this\.hubTab = (\w+), this\.data\.hubTab = \1, this\.save\(\)/);
     assert.match(bundle, /hubTab:\s*\(\w+ == null \? void 0 : \w+\.hubTab\) \|\| "feed"/);
-    assert.match(bundle, /this\.data\.downloadTarget = \w+\.value, this\.save\(\)/);
+    assert.match(bundle, /this\.data\.downloadTarget = \w+\.value;\s*void this\.save\(\)/);
   });
 
   it("resolveDirectOpenTarget resolves DOI forms to doi.org and passes URLs through", () => {

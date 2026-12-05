@@ -110,8 +110,7 @@ test("[L1] the three-file plugin embeds the reviewed logo without an unshipped a
   assert.match(main, /var SCHOLARIUM_LOGO_DATA_URL = "data:image\/png;base64,[A-Za-z0-9+/=]+";/);
   const brand = between(main, "const originalBrandBar = proto.renderBrandBar;", "const originalRender = proto.render;");
   assert.match(brand, /logo\.src = SCHOLARIUM_LOGO_DATA_URL/);
-  const plotter = between(main, "async function schOpenMaterialPlotter", "async function schOpenMaterialDatasetPicker");
-  assert.match(plotter, /src: SCHOLARIUM_LOGO_DATA_URL/);
+  assert.match(main, /async function openPlotStudioV2/);
 });
 
 test("[L1] Ketcher and its styles are statically bundled without runtime script loading", () => {

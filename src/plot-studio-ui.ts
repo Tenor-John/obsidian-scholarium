@@ -901,7 +901,7 @@ export async function openPlotStudioV2(
     exportSvgBtn.onclick = async () => {
       if (!lastRender) return;
       const folder = exportBasePath();
-      await plugin.app.vault.adapter.mkdir(folder).catch(() => {});
+      await ensureVaultFolder(folder);
       const outPath = `${folder}/figure.svg`;
       await plugin.app.vault.adapter.write(outPath, lastRender.svg);
       new De.Notice(`已导出 SVG：${outPath}`);
@@ -934,7 +934,7 @@ export async function openPlotStudioV2(
         if (!pngBlob) throw new Error("PNG 编码失败");
         const buf = await pngBlob.arrayBuffer();
         const folder = exportBasePath();
-        await plugin.app.vault.adapter.mkdir(folder).catch(() => {});
+        await ensureVaultFolder(folder);
         const outPath = `${folder}/figure.png`;
         await plugin.app.vault.adapter.writeBinary(outPath, buf);
         new De.Notice(`已导出高清 PNG (2x)：${outPath}`);

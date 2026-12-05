@@ -3,8 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const src = fs.readFileSync('vendor/native-weaver/scholarium-weaver-native.js', 'utf8');
-const start = src.indexOf('  async function refineUnknownQuery(');
-const end = src.indexOf('\n  function manifestRecords(', start);
+const start = src.indexOf('  function strings(value)');
+const end = src.indexOf('\n  var RETRIEVAL_FAILURE_STATUSES', start);
+assert.ok(start >= 0 && end > start, 'Weaver search compiler and refinement must be bundled');
 const box = { asRecord: x => x && typeof x === 'object' && !Array.isArray(x) ? x : {}, asArray: x => Array.isArray(x) ? x : [], str: x => typeof x === 'string' ? x : '', parseObject: JSON.parse };
 vm.runInNewContext(src.slice(start, end) + '\nthis.refine = refineUnknownQuery;', box);
 function setup(responses, answers) {
@@ -25,8 +26,11 @@ test('empty candidate results retain the original query', async () => {
  const x = setup([found('original'),found('')],[{ok:true,text:'{"query":"candidate"}'}]);
  assert.equal(await box.refine(x.ctx,'topic','original', s => x.log.push(s)), 'original');
 });
-test('unreviewed exclusions are rejected', async () => {
- const x = setup([found('original')],[{ok:true,text:'{"query":"candidate NOT other"}'}]);
- await assert.rejects(box.refine(x.ctx,'topic','original', () => {}), /NOT/);
- assert.equal(x.count(), 1);
+test('exclusions are moved to screening preferences before database probes', async () => {
+ const metadata = {};
+ const x = setup([found('original'), found('')],[{ok:true,text:'{"query":"candidate NOT other"}'}]);
+ assert.equal(await box.refine(x.ctx,'topic','original', () => {}, metadata), 'original');
+ assert.equal(x.count(), 2);
+ assert.ok(metadata.researchIntent.exclusion_preferences.includes('other'));
+ assert.ok(metadata.multiQueries.every(query => !/\bNOT\b/i.test(query)));
 });

@@ -207,20 +207,16 @@ describe("Material Library deterministic plotting", () => {
     assert.match(source, /sch-data-plot/);
     assert.match(source, /schMaterialReadDelimitedText/);
     assert.match(source, /schMaterialPlotVersions/);
-    assert.match(source, /打开所选版本修改/);
+    assert.match(source, /openPlotStudioV2/);
     assert.match(source, /materialAgentSkillAllowlist/);
-    assert.match(source, /schMaterialRunAllowedSkill/);
-    assert.match(source, /target_manifest_path/);
     assert.match(source, /library\.render\(root\d*\)/);
     assert.match(source, /chart_style/);
     assert.match(source, /gb18030/);
-    assert.match(source, /runGuidanceSkill/);
     assert.match(source, /Agent 指导/);
-    assert.match(source, /plt-pane-resizer/);
-    assert.match(source, /const asksQuestion =/);
-    assert.match(source, /\.action\) === "answer"/);
-    assert.match(source, /可对话的科研绘图 Agent/);
-    assert.match(source, /conversationHistory/);
+    assert.match(source, /plt-studio-hsplit/);
+    assert.match(source, /科研绘图工作台/);
+    assert.match(source, /最近对话/);
+    assert.match(source, /科学核验与计算依据/);
   });
 
   it("rescans generated plots every time the Material Library is entered", () => {

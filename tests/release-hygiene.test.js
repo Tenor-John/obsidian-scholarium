@@ -8,7 +8,8 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const root = path.join(__dirname, "..");
-const candidateRecord = "release-3.0.6-2026-11-26.md";
+const { version } = require("../manifest.json");
+const candidateRecord = `release-${version}.md`;
 
 function trackedFiles() {
   return execFileSync("git", ["ls-files", "-z"], { cwd: root })
