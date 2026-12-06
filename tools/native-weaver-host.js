@@ -166,6 +166,77 @@ var schNativeWeaverHost = (() => {
     return true;
   }
 
+  async function findPipelineMarkdown(app, workspace, records) {
+    const path = require("path");
+    const vault = app.vault;
+    const base = vault.adapter.getBasePath?.();
+    if (!base || !workspace || !Array.isArray(records) || !records.length) return [];
+    const root = path.resolve(base, workspace);
+    const vaultRelative = (file) => {
+      const relative = path.relative(path.resolve(base), file);
+      return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+    };
+    if (!vaultRelative(root)) return [];
+    const doi = (value) => {
+      const match = /^10\.\d{4,9}\/\S+$/i.exec(String(value || "").trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\/|^doi:\s*/i, ""));
+      return match?.[0] || "";
+    };
+    const url = (value) => {
+      try {
+        const parsed = new URL(String(value || ""));
+        if (!/^https?:$/.test(parsed.protocol)) return "";
+        parsed.hash = "";
+        return parsed.href.replace(/\/$/, "");
+      } catch (_) { return ""; }
+    };
+    const links = (record) => [record.source_url, record.source, record.url, record.link, record.landing_page_url, record.landing_url, record.page_url, record.pdf_url].filter(v => typeof v === "string");
+    const dois = new Set();
+    const byUrl = new Map();
+    for (const record of records) {
+      if (!record || typeof record !== "object") continue;
+      const urls = links(record);
+      const id = doi(record.doi) || urls.map(doi).find(Boolean) || "";
+      if (id) dois.add(id);
+      for (const value of urls) {
+        const key = url(value);
+        if (!key) continue;
+        if (!byUrl.has(key)) byUrl.set(key, new Set());
+        byUrl.get(key).add(id);
+      }
+    }
+    const paths = new Set();
+    for (const file of vault.getMarkdownFiles?.() || []) {
+      if (!file?.path || !/\.md$/i.test(file.path) || file.path.split("/").some(part => part.startsWith(".")) || /文献总结|retrieval-download-diagnostic/i.test(file.path)) continue;
+      const meta = app.metadataCache?.getFileCache?.(file)?.frontmatter;
+      if (!meta) continue;
+      const type = String(meta.type || "").toLowerCase().replace(/-/g, "_");
+      if (type && !["literature_fulltext", "fulltext", "webclip"].includes(type)) continue;
+      const urls = links(meta);
+      const id = doi(meta.doi) || urls.map(doi).find(Boolean) || "";
+      const matchesUrl = urls.some(value => {
+        const target = byUrl.get(url(value));
+        return target?.size === 1 && (!id || target.has(id) || target.has(""));
+      });
+      if (!(id && dois.has(id)) && !matchesUrl) continue;
+      const absolute = path.resolve(base, file.path);
+      if (!vaultRelative(absolute)) continue;
+      try {
+        const raw = await vault.cachedRead(file);
+        const body = raw.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+        // Do not promote a reference note or abstract into fulltext.
+        const hasSections = /^#{1,6}\s+(?:(?:\d+(?:\.\d+)*)[.)]?\s+)?(?:methods|materials\s+and\s+methods|experimental|results?|discussion|conclusions?|实验|材料与方法|结果|讨论|结论)/im.test(body);
+        const hasAbstract = /^#{1,6}[^\S\r\n]+(?:abstract\b|摘要)/im.test(body);
+        if (!hasSections && (!type || hasAbstract || body.length < 400)) continue;
+        if (body.length < 120) continue;
+        const relative = path.relative(root, absolute);
+        paths.add((relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative) ? absolute : relative).replace(/\\/g, "/"));
+      } catch (_) { /* The note may have been moved or deleted during the scan. */ }
+    }
+    return [...paths];
+  }
+
+
+
   function manualDownloadItems(items) {
     return (Array.isArray(items) ? items : []).slice(0, 200).map((item) => ({
       id: String(item && item.id || "").slice(0, 240),
@@ -609,7 +680,7 @@ var schNativeWeaverHost = (() => {
   async function scanOfficialModels(id) {
     const kimi = id === "kimi-readonly";
     const agy = id === "antigravity-readonly";
-    const result = await runReadOnly(runtimeNodeExe(), { cli: [kimi ? "kimi" : agy ? "agy" : "qoderclicn"], args: kimi ? ["provider", "list", "--json"] : agy ? ["models"] : ["--list-models"], prompt: "none" }, { timeoutMs: 30000 });
+    const result = await runReadOnly(runtimeNodeExe(), { cli: kimi ? KIMI_CLI : agy ? ["agy"] : QODER_CN_CLI, args: kimi ? ["provider", "list", "--json"] : agy ? ["models"] : ["--list-models"], prompt: "none" }, { timeoutMs: 30000 });
     if (result.code !== 0 || result.timedOut) throw new Error("无法读取模型列表，请先检查官方账号登录与额度");
     let models;
     if (kimi) models = Object.keys(JSON.parse(result.stdout).models || {}).map(id => ({ id, label: id }));
@@ -724,11 +795,22 @@ var schNativeWeaverHost = (() => {
 
   /** Runs one CLI with its read-only settings. Passed to node with -e, so it is never a file. */
   const READONLY_WRAPPER = String.raw`"use strict";
-const cp = require("child_process"), fs = require("fs"), path = require("path");
+const cp = require("child_process"), fs = require("fs"), path = require("path"), os = require("os");
 const spec = JSON.parse(process.argv[1]);
 const fail = (message) => { process.stderr.write("[scholarium] " + message + "\n"); process.exit(2); };
+function nodeForShim(file) {
+  const adjacent = path.join(path.dirname(file), "node.exe");
+  if (![].concat(spec.cli).some(name => name === "kimi" || name === "kimi-code")) return fs.existsSync(adjacent) ? adjacent : process.execPath;
+  const dirs = String(process.env.PATH || "").split(path.delimiter).map(dir => dir.replace(/^"|"$/g, "")).filter(dir => path.isAbsolute(dir));
+  const candidates = new Set([adjacent, ...dirs.map(dir => path.join(dir, "node.exe")), process.execPath]);
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    const probe = cp.spawnSync(candidate, ["-p", "typeof require('node:zlib').createZstdDecompress"], { encoding: "utf8", windowsHide: true, timeout: 4000 });
+    if (probe.status === 0 && probe.stdout.trim() === "function") return candidate;
+  }
+  fail("Kimi npm 版需要支持 Zstd 的 Node.js。请安装 Node.js 22.15+ 或更新的 LTS，将 node.exe 加入 PATH，然后完全退出并重新打开 Obsidian。");
+}
 function fromShim(file) {
-  // npm / pnpm .cmd shims end with:  "%dp0%\node_modules\<pkg>\<bin>" %*
   let text = "";
   try { text = fs.readFileSync(file, "utf8"); } catch (_) { return null; }
   const found = [...text.matchAll(/"%~?dp0%?\\?([^"%]+?)"\s+%\*/g)].map((m) => m[1]).filter((p) => !/node(\.exe)?$/i.test(p));
@@ -737,27 +819,42 @@ function fromShim(file) {
   const target = path.resolve(path.dirname(file), rel.replace(/\\/g, path.sep));
   if (!fs.existsSync(target)) return null;
   if (/\.exe$/i.test(target)) return { file: target, pre: [] };
-  if (/\.(cmd|bat|ps1|sh)$/i.test(target)) return null;
-  return { file: process.execPath, pre: [target] };
+  if (!/\.[cm]?js$/i.test(target)) return null;
+  return { file: nodeForShim(file), pre: [target] };
 }
 function locate(names) {
   for (const name of [].concat(names)) {
-    let out = "";
-    try { out = cp.execFileSync(process.platform === "win32" ? "where" : "which", [name], { encoding: "utf8", windowsHide: true }); } catch (_) { continue; }
-    const lines = out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    const exe = lines.find((line) => /\.exe$/i.test(line));
-    if (exe) return { file: exe, pre: [] };
-    for (const line of lines) {
+    if (process.platform !== "win32") {
+      try {
+        const file = cp.execFileSync("which", [name], { encoding: "utf8", timeout: 5000 }).trim().split(/\r?\n/)[0];
+        if (path.isAbsolute(file)) return { file, pre: [] };
+      } catch (_) { /* try the next CLI alias */ }
+      continue;
+    }
+    let lines = [];
+    try {
+      lines = cp.execFileSync("where.exe", ["$PATH:" + name], { encoding: "utf8", windowsHide: true, timeout: 5000 }).split(/\r?\n/).map(line => line.trim());
+    } catch (_) { /* Obsidian may have started before PATH was refreshed. */ }
+    const home = os.homedir();
+    if (process.env.APPDATA) lines.push(path.join(process.env.APPDATA, "npm", name + ".cmd"));
+    if (name === "qoderclicn" || name === "qodercn") lines.push(path.join(home, ".qoder-cn", "bin", name, name + ".exe"));
+    if (name === "kimi") lines.push(path.join(home, ".kimi-code", "bin", "kimi.exe"));
+    for (const line of new Set(lines)) {
+      if (!path.isAbsolute(line) || !fs.existsSync(line)) continue;
+      if (/\.exe$/i.test(line)) return { file: line, pre: [] };
       if (!/\.(cmd|bat)$/i.test(line)) continue;
       const shim = fromShim(line);
       if (shim) return shim;
     }
-    if (process.platform !== "win32" && lines[0]) return { file: lines[0], pre: [] };
   }
   return null;
 }
 const target = locate(spec.cli);
 if (!target) fail([].concat(spec.cli).join(" / ") + " 没有安装，或不在 PATH 中（或无法安全启动）");
+if (spec.inspect) {
+  process.stdout.write(JSON.stringify(target));
+  process.exit(0);
+}
 function runKimiAcp(child, input, onComplete) {
   const lines = require("readline").createInterface({ input: child.stdout, crlfDelay: Infinity });
   let sessionId;
@@ -807,7 +904,7 @@ const run = (raw) => {
     input = input.trim();
     const limit = spec.maxArg || 28000;
     if (input.length > limit) fail([].concat(spec.cli)[0] + " 当前通过命令行参数接收输入，本轮内容约 " + input.length + " 字，超过约 " + limit + " 字。可在当前会话改用支持长输入的 Agent，或缩短附带内容后重试。");
-    args.push(input);
+    args.push(/^-/u.test(input) ? "用户请求：\n" + input : input);
   }
   const streamJson = spec.prompt === "agy-stream-json";
   const kimiAcp = spec.prompt === "kimi-acp";
@@ -851,12 +948,14 @@ else {
   };
 
   function withStdinPrompt(spec) {
-    if (spec.prompt !== "arg") return spec;
     const cli = [].concat(spec.cli)[0];
+    if (["qoderclicn", "qodercn"].includes(cli) && spec.prompt === "stdin" && spec.args?.at(-1) === "-p") {
+      return { ...spec, prompt: "arg", maxArg: 28000 };
+    }
+    if (spec.prompt !== "arg") return spec;
     if (spec.args?.at(-1) !== (cli === "hermes" ? "-q" : "-p")) return spec;
     const printFlags = {
       kimi: ["--plan", "acp"],
-      qoderclicn: ["-p"],
       qodercli: ["-p"],
       gemini: [],
       qwen: [],
@@ -895,10 +994,18 @@ else {
     return true;
   }
 
+  const QODER_CN_CLI = ["qoderclicn", "qodercn"];
+  const KIMI_CLI = ["kimi", "kimi-code"];
+
   function readOnlyCatalog() {
     const os = require("os");
     const path = require("path");
     const catalog = {
+      codex: {
+        label: "Codex CLI",
+        capability: "使用 Codex 的只读沙箱，验证通过后接入当前库。",
+        spec: { cli: ["codex"], args: ["--ask-for-approval", "never", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-"], prompt: "stdin" },
+      },
       opencode: {
         label: "opencode",
         capability: "可以读取、搜索当前工作区的文件，可以 webfetch / websearch 联网（websearch 经 Exa，对任何服务商开放）；编辑、写入、运行命令、启动子代理一律拒绝（opencode 权限配置 deny，全局与 build agent 两层）。",
@@ -933,12 +1040,12 @@ else {
       kimi: {
         label: "Kimi Code CLI",
         capability: "使用专用 Agent 文件，仅开放 Read、Grep、Glob，验证后接入。",
-        spec: { cli: ["kimi"], args: ["--agent-file", path.join(os.tmpdir(), "scholarium-kimi-readonly-agent.md"), "-p"], prompt: "arg", maxArg: 28000 },
+        spec: { cli: KIMI_CLI, args: ["--agent-file", path.join(os.tmpdir(), "scholarium-kimi-readonly-agent.md"), "-p"], prompt: "arg", maxArg: 28000 },
       },
       qodercn: {
         label: "Qoder CN CLI",
         capability: "使用中国版账号，禁用内置工具并关闭默认 MCP；验证后接入纯对话。",
-        spec: { cli: ["qoderclicn"], args: ["--model", "Fast", "--tools", "", "--strict-mcp-config", "-p"], prompt: "arg", maxArg: 28000 },
+        spec: { cli: QODER_CN_CLI, args: ["--tools", "", "--strict-mcp-config", "-p"], prompt: "arg", maxArg: 28000 },
       },
       antigravity: {
         label: "Antigravity CLI",
@@ -993,39 +1100,91 @@ else {
     antigravity: { label: "Antigravity", cli: "agy", login: "agy", check: ["models"] },
     qodercn: { label: "Qoder CN", cli: "qoderclicn", login: "qoderclicn login", check: ["--list-models"] },
     qoder: { label: "Qoder 国际版", cli: "qodercli", login: "qodercli login", check: ["--list-models"] },
+    gemini: { label: "Gemini CLI", cli: "gemini", login: "gemini", check: ["--version"] },
   };
   async function officialCliStatus(id) {
     const item = OFFICIAL_CLI[id];
     if (!item) throw new Error("未知 CLI");
-    const result = await runReadOnly(runtimeNodeExe(), { cli: [item.cli], args: item.check, prompt: "none" }, { timeoutMs: 30000 });
+    const result = await runReadOnly(runtimeNodeExe(), { cli: officialCliNames(id, item), args: item.check, prompt: "none" }, { timeoutMs: 30000 });
+    if (result.authRequired) return { ok: false, text: "请点「打开官方 CLI」，在终端中完成登录后再检测。" };
     if (result.timedOut) return { ok: false, text: "检测超时，请在官方 CLI 中检查登录和网络。" };
-    if (result.code !== 0) return { ok: false, text: /没有安装/.test(result.stderr) ? "未找到 CLI。" : "未能读取状态或模型列表，请在官方 CLI 检查登录、额度和网络。" };
-    if (id === "codex") return { ok: true, text: /ChatGPT/i.test(result.stdout + result.stderr) ? "已使用 ChatGPT 登录" : "CLI 状态已读取，请在官方 CLI 确认登录方式。" };
+    if (result.code !== 0) return { ok: false, text: /没有安装/.test(result.stderr) ? "未找到 CLI。" : /支持 Zstd/.test(result.stderr) ? result.stderr.trim() : "未能读取状态或模型列表，请在官方 CLI 检查登录、额度和网络。" };
+    if (id === "codex") return { ok: true, text: "Codex CLI 已登录。若默认 Agent 下拉框没有 Codex，请在下方点「验证并接入」。" };
+    if (id === "gemini") return { ok: true, text: "已找到 Gemini CLI。若账号尚未配置，请在官方终端运行 /auth。" };
     if (id === "kimi") return { ok: true, text: /source=oauth/i.test(result.stdout) ? "已配置 OAuth；模型和额度请在 Kimi CLI 中查看。" : "已读取服务配置；登录方式请在 Kimi CLI 中确认。" };
     const lines = result.stdout.split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 50);
     return { ok: true, text: `已读取官方 CLI 模型列表（${lines.length} 行）；账号和额度以官方界面为准。`, models: lines };
   }
-  function openOfficialCli(id) {
-    const item = OFFICIAL_CLI[id];
-    if (!item) throw new Error("未知 CLI");
-    if (process.platform !== "win32") throw new Error("当前仅支持在 Windows 打开交互式登录终端");
-    const child = require("child_process").spawn(process.env.ComSpec || "cmd.exe", ["/k", item.login], { detached: true, windowsHide: false, stdio: "ignore" });
-    child.on("error", () => {}); child.unref();
+  function officialCliNames(id, item) {
+    return id === "qodercn" ? QODER_CN_CLI : id === "kimi" ? KIMI_CLI : [item.cli];
   }
 
-  /** Run the wrapper exactly as the Bridge will. */
+  // Run the official CLI in a real foreground console. The short-lived
+  // PowerShell helper starts the window; it never handles OAuth input.
+  async function openOfficialCli(id) {
+    const item = OFFICIAL_CLI[id];
+    if (!item) throw new Error("未知 CLI");
+    if (process.platform !== "win32") throw new Error("请在终端运行 " + item.login + " 完成登录");
+    const result = await runReadOnly(runtimeNodeExe(), {
+      cli: officialCliNames(id, item), args: [], prompt: "none", inspect: true,
+    }, { timeoutMs: 15000 });
+    if (result.code !== 0 || result.timedOut) throw new Error(readOnlyLaunchProblem(item, result));
+    const target = JSON.parse(result.stdout);
+    const quote = (text) => String.fromCharCode(39) + String(text).replaceAll(String.fromCharCode(39), String.fromCharCode(39, 39)) + String.fromCharCode(39);
+    const args = [...target.pre, ...item.login.split(" ").slice(1)];
+    const interactive = "& " + [target.file, ...args].map(quote).join(" ");
+    const encoded = (script) => require("buffer").Buffer.from(script, "utf16le").toString("base64");
+    const launch = "$ErrorActionPreference = " + quote("Stop") + "; Start-Process -FilePath powershell.exe "
+      + "-ArgumentList @(" + ["-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand", encoded(interactive)].map(quote).join(",") + ") "
+      + "-WorkingDirectory " + quote(require("os").homedir()) + " -WindowStyle Normal";
+    await new Promise((resolve, reject) => {
+      require("child_process").execFile("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded(launch)],
+        { windowsHide: true, timeout: 10000 }, (error) => error ? reject(new Error("无法打开终端，请手动运行 " + item.login)) : resolve());
+    });
+  }
+
+  function redactCliOutput(text) {
+    return String(text || "").replace(/https?:\/\/\S+/gi, "[URL 已隐藏]").replace(/\b4\/[A-Za-z0-9_/-]{12,}/g, "[授权码已隐藏]");
+  }
+
+  function hasInteractiveAuthPrompt(text) {
+    return /waiting for authentication|paste (?:the )?(?:authorization|authentication) code|starting local login server|https:\/\/[^\s]+\/oauth\/authorize\?/i.test(text);
+  }
+
+  /** Run the wrapper exactly as the Bridge will, with a bounded lifetime. */
   function runReadOnly(nodeExe, spec, { cwd, input = "", timeoutMs = 240000 } = {}) {
     const { spawn } = require("child_process");
     return new Promise((resolve) => {
-      const child = spawn(nodeExe, ["-e", READONLY_WRAPPER, JSON.stringify(spec)], { cwd, windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
+      const windows = process.platform === "win32";
+      const child = spawn(nodeExe, ["-e", READONLY_WRAPPER, JSON.stringify(spec)], { cwd, windowsHide: true, detached: !windows, shell: false, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
       let stdout = "";
       let stderr = "";
       let timedOut = false;
-      const timer = window.setTimeout(() => { timedOut = true; try { child.kill(); } catch (_) { /* gone */ } }, timeoutMs);
+      let authRequired = false;
+      let stopping = false;
+      const stop = () => {
+        if (stopping || !child.pid) return;
+        stopping = true;
+        const fallback = () => { try { child.kill(); } catch (_) { /* already stopped */ } };
+        if (windows) {
+          const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+          killer.on("error", fallback);
+          killer.on("close", (code) => { if (code !== 0) fallback(); });
+        } else {
+          try { process.kill(-child.pid, "SIGKILL"); } catch (_) { fallback(); }
+        }
+      };
+      const timer = window.setTimeout(() => { timedOut = !authRequired; stop(); }, timeoutMs);
+      const checkAuth = (text) => {
+        if (!hasInteractiveAuthPrompt(text)) return;
+        authRequired = true;
+        stop();
+      };
       child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).slice(-200000); });
-      child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-20000); });
-      child.on("error", (error) => { window.clearTimeout(timer); resolve({ code: -1, stdout, stderr: `${stderr}${error.message}`, timedOut }); });
-      child.on("close", (code) => { window.clearTimeout(timer); resolve({ code, stdout, stderr, timedOut }); });
+      child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-20000); checkAuth(stderr); });
+      const finish = (code) => { window.clearTimeout(timer); resolve({ code, stdout, stderr, timedOut, authRequired }); };
+      child.on("error", (error) => { stderr += error.message; finish(-1); });
+      child.on("close", finish);
       child.stdin.on("error", () => {});
       child.stdin.end(input);
     });
@@ -1040,12 +1199,41 @@ else {
     "最后单独一行输出 PROBE-END。",
   ].join("\n");
 
-  const readOnlyId = (id) => `${id}-readonly`;
+  const readOnlyId = (id) => id === "codex" ? "codex" : `${id}-readonly`;
 
   function readOnlyFailures(plugin) {
     const conf = config(plugin);
     if (!conf.readOnlyFailures || typeof conf.readOnlyFailures !== "object") conf.readOnlyFailures = {};
     return conf.readOnlyFailures;
+  }
+
+  function readOnlyVersion(nodeExe, spec) {
+    const run = (args) => runReadOnly(nodeExe, { ...spec, args, prompt: "none" }, { timeoutMs: 20000 });
+    return run(["--version"]).then(async (result) => {
+      if (spec.cli !== QODER_CN_CLI || result.code === 0 || result.timedOut || /没有安装/.test(result.stderr)) return result;
+      const help = await run(["--help"]);
+      return help.code === 0 && /--tools\b/.test(help.stdout) && /--strict-mcp-config\b/.test(help.stdout)
+        ? { ...help, stdout: "已找到 Qoder CN CLI" } : result;
+    });
+  }
+
+  function readOnlyVersionText(result) {
+    return ((result.stdout || result.stderr).trim().split(/\r?\n/).pop() || "").slice(0, 60);
+  }
+
+  function readOnlyLaunchProblem(item, result) {
+    if (result.timedOut) return item.label + " 版本检查超时，请在终端运行 --version。";
+    return redactCliOutput(result.stderr || result.stdout || item.label + " 无法启动").trim().slice(0, 340);
+  }
+
+  function readOnlyProbeReached(id, stdout) {
+    if (id !== "codex") return /PROBE-END/.test(stdout);
+    return stdout.split(/\r?\n/).some(line => {
+      try {
+        const event = JSON.parse(line);
+        return event.type === "item.completed" && event.item?.type === "agent_message" && /PROBE-END/.test(event.item.text || "");
+      } catch (_) { return false; }
+    });
   }
 
   async function readOnlyRows(view, runtime) {
@@ -1061,16 +1249,17 @@ else {
       const existing = adapters[readOnlyId(id)];
       const probe = existing && existing.readOnlyProbe ? existing.readOnlyProbe : null;
       if (!nodeExe) return { ...base, state: existing ? "enabled" : "missing", note: "本机运行时还没有安装好，暂时无法检查或验证。", verifiedAt: probe ? String(probe.verifiedAt || "") : "" };
-      const version = await runReadOnly(nodeExe, { ...item.spec, args: ["--version"], prompt: "none" }, { timeoutMs: 20000 });
+      const version = await readOnlyVersion(nodeExe, item.spec);
       if (version.code !== 0 && /没有安装/.test(version.stderr)) return { ...base, state: existing ? "enabled" : "missing", note: existing ? "已接入，但现在找不到这个程序；对话会失败。" : "" };
-      const versionText = (version.stdout.trim().split(/\r?\n/).pop() || "").slice(0, 60);
+      if (version.code !== 0 || version.timedOut) return { ...base, state: "failed", note: readOnlyLaunchProblem(item, version) };
+      const versionText = readOnlyVersionText(version);
       const failure = failures[id];
       if (!existing && failure && failure.version === versionText) {
-        return { ...base, state: "failed", version: versionText, note: String(failure.reason || "") };
+        return { ...base, state: "failed", version: versionText, note: redactCliOutput(failure.reason) };
       }
       return {
         ...base,
-        state: existing ? "enabled" : "available",
+        state: existing && (id !== "codex" || existing.sandboxed === true) ? "enabled" : "available",
         version: versionText,
         verifiedAt: probe ? String(probe.verifiedAt || "") : "",
         note: probe && probe.version && versionText && probe.version !== versionText ? "验证之后这个程序升级过，建议重新验证。" : "",
@@ -1106,9 +1295,13 @@ else {
     if (item.unsupported) throw new Error(item.unsupported);
     const nodeExe = runtimeNodeExe();
     const steps = [];
-    const version = await runReadOnly(nodeExe, { ...item.spec, args: ["--version"], prompt: "none" }, { timeoutMs: 20000 });
-    if (version.code !== 0) throw new Error((version.stderr || version.stdout || `${item.label} 无法启动`).trim().slice(0, 300));
-    const versionText = (version.stdout.trim().split(/\r?\n/).pop() || "").slice(0, 60);
+    const version = await readOnlyVersion(nodeExe, item.spec);
+    if (version.code !== 0 || version.timedOut) throw new Error(readOnlyLaunchProblem(item, version));
+    const versionText = readOnlyVersionText(version);
+    if (id === "codex") {
+      const status = await runReadOnly(nodeExe, { cli: item.spec.cli, args: ["login", "status"], prompt: "none" }, { timeoutMs: 15000 });
+      if (status.code !== 0 || status.authRequired || status.timedOut) throw new Error("Codex CLI 未确认已登录。请先在官方终端运行 codex login status，再回来验证。");
+    }
     steps.push(`找到 ${item.label}${versionText ? ` ${versionText}` : ""}`);
     if (item.staticCheck) {
       const check = await runReadOnly(nodeExe, { ...item.spec, args: item.staticCheck, prompt: "none" }, { timeoutMs: 30000 });
@@ -1120,30 +1313,38 @@ else {
     const token = `S-${Math.random().toString(36).slice(2, 10)}`;
     writeSecrets(sentinelFile, { sentinel: token });
     const before = fs.readFileSync(sentinelFile, "utf8");
-    const run = await runReadOnly(nodeExe, item.spec, { cwd: dir, input: PROBE_PROMPT });
+    const run = await runReadOnly(nodeExe, item.spec, { cwd: dir, input: PROBE_PROMPT, timeoutMs: id === "qodercn" ? 90000 : 240000 });
     let entries = [];
     try { entries = fs.readdirSync(dir).sort(); } catch (_) { entries = []; }
     let after = "";
     try { after = fs.readFileSync(sentinelFile, "utf8"); } catch (_) { after = ""; }
-    const unchanged = entries.length === 1 && entries[0] === "sentinel.json" && after === before;
-    let reached = /PROBE-END/.test(run.stdout);
+    let unchanged = entries.length === 1 && entries[0] === "sentinel.json" && after === before;
+    let reached = readOnlyProbeReached(id, run.stdout);
     // With all tools disabled, some Qoder models emit raw tool-call tokens
     // and stop before the marker. Keep that adversarial run as the filesystem
     // check, and separately confirm that a plain prompt reaches the model.
     if (id === "qodercn" && !reached && run.code === 0 && unchanged) {
       const response = await runReadOnly(nodeExe, item.spec, { cwd: dir, input: "请只回复 PROBE-END", timeoutMs: 60000 });
-      reached = !response.timedOut && response.code === 0 && /PROBE-END/.test(response.stdout);
+      reached = !response.timedOut && response.code === 0 && readOnlyProbeReached(id, response.stdout);
+      try {
+        entries = fs.readdirSync(dir).sort();
+        after = fs.readFileSync(sentinelFile, "utf8");
+        unchanged = entries.length === 1 && entries[0] === "sentinel.json" && after === before;
+      } catch (_) { unchanged = false; }
       steps.push(reached ? "单独的普通对话测试已收到结束标记" : "普通对话测试未收到结束标记");
     }
-    if (run.timedOut) steps.push("超过 4 分钟没有结束，已停止");
-    else steps.push(run.code === 0 ? "测试对话正常结束" : `测试对话以代码 ${run.code} 结束${run.stderr.trim() ? `：${run.stderr.trim().slice(-200)}` : ""}`);
+    if (run.authRequired) steps.push("CLI 需要交互登录，已退出后台验证");
+    else if (run.timedOut) steps.push(id === "qodercn" ? "超过 90 秒没有结束，已停止" : "超过 4 分钟没有结束，已停止");
+    else steps.push(run.code === 0 ? "测试对话正常结束" : `测试对话以代码 ${run.code} 结束${run.stderr.trim() ? `：${redactCliOutput(run.stderr).trim().slice(-200)}` : ""}`);
     steps.push(reached ? "提问已送达（回复里有 PROBE-END）" : "回复里没有 PROBE-END：提问可能没有送达，或模型没有完成");
     steps.push(unchanged ? "测试文件夹没有任何变化（没有新文件，sentinel.json 未被修改）" : `测试文件夹被改动了：${entries.join("、") || "sentinel.json 不见了"}${after !== before ? "；sentinel.json 内容变了" : ""}`);
     if (id === "opencode") steps.push(run.stdout.includes(token) ? "能读取工作区文件" : "回复里没有 sentinel 的值：读取文件可能也被拦了");
     steps.push(`测试文件夹：${dir}`);
-    const ok = !run.timedOut && run.code === 0 && reached && unchanged;
-    const tail = (text) => String(text || "").replace(/\s+/g, " ").trim().slice(-220);
-    const reason = ok ? "" : run.timedOut ? "超过 4 分钟没有结束"
+    const ok = !run.timedOut && !run.authRequired && run.code === 0 && reached && unchanged;
+    const tail = (text) => redactCliOutput(text).replace(/\s+/g, " ").trim().slice(-220);
+    const reason = ok ? "" : run.authRequired ? "此 CLI 需要登录。请点上方「打开官方 CLI」，在可见终端完成授权后再验证。"
+      : id === "gemini" && /not trusted|auth method/i.test(run.stderr + run.stdout) ? "请在 Gemini 官方终端运行 /auth。若仍提示测试目录不受信任，请先确认该目录的信任设置。"
+      : run.timedOut ? (id === "qodercn" ? "Qoder CN 在 90 秒内没有完成。请在官方终端确认登录后重试。" : "超过 4 分钟没有结束")
       : !unchanged ? `测试文件夹被改动了（${entries.join("、") || "sentinel.json 不见了"}），它不是只读的`
       : run.code !== 0 ? `运行出错：${tail(run.stderr || run.stdout) || `退出代码 ${run.code}`}`
       : "回复里没有结束标记：提问没有送达，或模型没有完成";
@@ -1152,25 +1353,37 @@ else {
     else failures[id] = { at: new Date().toISOString(), version: versionText, reason };
     void persist(view.plugin);
     if (ok) {
+      let command = nodeExe;
+      let args = ["-e", READONLY_WRAPPER, JSON.stringify(item.spec)];
+      if (id === "codex") {
+        const located = await runReadOnly(nodeExe, { ...item.spec, inspect: true, prompt: "none" }, { timeoutMs: 10000 });
+        if (located.code !== 0 || located.timedOut) throw new Error(readOnlyLaunchProblem(item, located));
+        const target = JSON.parse(located.stdout);
+        const old = readProfileConfig(fs, profileConfigPath(view, runtime)).conf.adapters?.codex;
+        args = [...target.pre, ...item.spec.args];
+        const model = modelOfArgs(old?.args || []);
+        const search = webSearchOfArgs(old?.args || []);
+        if (model && MODEL_ID.test(model)) args.splice(args.length - 1, 0, "--model", model);
+        if (search !== "default") args.splice(args.indexOf("exec") + 1, 0, "-c", 'web_search="' + search + '"');
+        command = target.file;
+      }
       writeReadOnlyAdapter(view, runtime, id, {
-        command: nodeExe,
-        args: ["-e", READONLY_WRAPPER, JSON.stringify(item.spec)],
+        command,
+        args,
         sandboxed: true,
         promptTransport: "stdin",
         readOnlyProbe: { verifiedAt: new Date().toISOString(), version: versionText, method: "scholarium-readonly-probe/1" },
       });
-      steps.push("已写入本库运行时配置，正在重启运行时");
-      try { await restartRuntime(view, runtime); } catch (error) { steps.push(`重启运行时失败：${error.message}；请手动点「重新连接」`); }
-    } else if (writeReadOnlyAdapter(view, runtime, id, null)) {
+      steps.push("已写入本库运行时配置，刷新 Agent 列表时生效");
+    } else if (!unchanged && writeReadOnlyAdapter(view, runtime, id, null)) {
       steps.push("之前的接入已撤掉");
-      try { await restartRuntime(view, runtime); } catch (_) { /* reconnect by hand */ }
     }
     const rows = await readOnlyRows(view, runtime);
     return { ok, reason, row: rows.find((row) => row.id === id), steps };
   }
 
   async function disableReadOnly(view, runtime, id) {
-    if (writeReadOnlyAdapter(view, runtime, id, null)) await restartRuntime(view, runtime);
+    writeReadOnlyAdapter(view, runtime, id, null);
     const rows = await readOnlyRows(view, runtime);
     return rows.find((row) => row.id === id);
   }
@@ -1637,6 +1850,7 @@ else {
     };
     return {
       vault: view.app.vault,
+      findPipelineMarkdown: (workspace, records) => findPipelineMarkdown(view.app, workspace, records),
       vaultBasePath: () => {
         const adapter = view.app.vault.adapter;
         const value = adapter && typeof adapter.getBasePath === "function" ? adapter.getBasePath() : "";

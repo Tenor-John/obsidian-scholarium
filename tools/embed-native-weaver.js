@@ -233,6 +233,47 @@ function applyChatRuntimePatches(page, recoveryOnly = false) {
   return patched;
 }
 
+function applyAgentAccessPatches(page) {
+  const patches = [
+    ["login.addEventListener(\"click\", () => { try { host.officialCli.login(item.id); status.textContent = \"已请求打开终端，请在终端完成登录。\"; } catch (error) { status.textContent = `无法打开：${error.message || error}`; } });","login.addEventListener(\"click\", () => void (async () => {\n            login.disabled = true;\n            status.textContent = \"正在打开官方终端…\";\n            try {\n              await host.officialCli.login(item.id);\n              status.textContent = \"请在新终端完成登录。若网页显示授权码，请回到这个终端粘贴并按回车。完成后再检测或验证。\";\n            } catch (error) {\n              status.textContent = `无法打开：${error.message || error}`;\n            } finally {\n              login.disabled = false;\n            }\n          })());","交互式 CLI 登录"],
+    ["onAgentsChanged: async () => { page.agentsLoaded = false; await page.refreshAgents(); },","onAgentsChanged: async () => { page.agentsLoaded = false; await page.refreshAgents(); return page.snapshot().agents; },","刷新 Agent 接入界面 1"],
+    ["            agents: page.snapshot().agents,\n            loadMemory:","            agents: page.snapshot().agents,\n            onAgentsChanged: async () => { page.agentsLoaded = false; await page.refreshAgents(); return page.snapshot().agents; },\n            loadMemory:","刷新 Agent 接入界面 2"],
+    ["      const verifyOne = async (id2) => {","      const refreshChoices = async () => {\n        const agents = await this.options.onAgentsChanged?.();\n        const select = this.inputs.get(\"agentId\");\n        if (!Array.isArray(agents) || !select) return;\n        const current = select.value;\n        this.options.agents = agents;\n        select.replaceChildren(...this.agentSelect(doc, current).children);\n        select.value = current;\n      };\n      const verifyOne = async (id2) => {","刷新 Agent 接入界面 3"],
+    ["        await this.options.onAgentsChanged?.();","        await refreshChoices();","刷新 Agent 接入界面 4"],
+    ["              await host.readOnly.disable(item.id);\n              results.delete(item.id);","              await host.readOnly.disable(item.id);\n              await refreshChoices();\n              results.delete(item.id);","刷新 Agent 接入界面 5"],
+    ["    agentSelect(doc) {","    agentSelect(doc, current = this.options.settings.agentId) {","刷新 Agent 接入界面 6"],
+    ["      const reported = this.options.agents ?? [];\n      const current = this.options.settings.agentId;","      const reported = this.options.agents ?? [];","刷新 Agent 接入界面 7"],
+    ["\"access-failed\", false);","\"access-failed\", true);","刷新 Agent 接入界面 8"],
+  ];
+  for (const [anchor, replacement, label] of patches) {
+    if (countOf(page, anchor) !== 1) throw new Error(label + "的源码锚点不唯一");
+    page = page.replace(anchor, () => replacement);
+  }
+  return page;
+}
+
+function applyPipelineMarkdownPatches(page) {
+  const patches = [
+    ["    const missing = (target.needs || []).filter((key) => !hasValue(state, key));", "    const acceptsMarkdown = target.id === \"nature-reader\" || target.id === \"obsidian-bases\";\n    const missing = (target.needs || []).filter((key) => {\n      if (key === \"downloadedPaths\" && acceptsMarkdown && hasValue(state, \"fulltextPaths\")) return false;\n      return !hasValue(state, key);\n    });"],
+    ["          ...host.publishManualDownloads ? { publishManualDownloads: host.publishManualDownloads } : {},","          ...host.publishManualDownloads ? { publishManualDownloads: host.publishManualDownloads } : {},\n          ...host.findPipelineMarkdown ? { findPipelineMarkdown: host.findPipelineMarkdown } : {},"],
+    ["        ...tools.publishManualDownloads ? { publishManualDownloads: tools.publishManualDownloads } : {},","        ...tools.publishManualDownloads ? { publishManualDownloads: tools.publishManualDownloads } : {},\n        ...tools.findPipelineMarkdown ? { findPipelineMarkdown: tools.findPipelineMarkdown } : {},"],
+    ["    const record2 = historyRun.record;\n    if (!record2) {\n      ctx.notice(\"这条历史没有可恢复的状态包","    let record2 = historyRun.record;\n    if (record2?.state && ctx.findPipelineMarkdown && isSameOrChildWorkspace(ctx.scope().workspaceRoot, historyRun.workspace)) {\n      const matches = await ctx.findPipelineMarkdown(historyRun.workspace, asArray(record2.state.combined));\n      record2 = { ...record2, state: { ...record2.state, fulltextPaths: [...new Set([...asArray(record2.state.fulltextPaths), ...matches])] } };\n    }\n    if (!record2) {\n      ctx.notice(\"这条历史没有可恢复的状态包"],
+    ["      let pdfPaths = asArray(state.downloadedPaths).map(str).filter(Boolean);\n      let downloadAttempts","      const previousPaths = asArray(state.downloadedPaths).map(str);\n      let pdfPaths = previousPaths.filter(file => /\\.pdf$/i.test(file));\n      const matchedMarkdown = ctx.findPipelineMarkdown ? await ctx.findPipelineMarkdown(run.workspace, combined) : [];\n      state.fulltextPaths = [...new Set([...asArray(state.fulltextPaths), ...previousPaths, ...matchedMarkdown].map(str).filter(file => /\\.md$/i.test(file)))];\n      let downloadAttempts"],
+    ["        pdfPaths = manifestPdfPaths(download);\n        const downloadManifest","        const retrieved = manifestPdfPaths(download);\n        pdfPaths = retrieved.filter(file => /\\.pdf$/i.test(file));\n        state.fulltextPaths = [...new Set([...state.fulltextPaths, ...retrieved.filter(file => /\\.md$/i.test(file))])];\n        const downloadManifest"],
+    ["        state.cards6 = asArray(asRecord(asRecord(reader).manifest).cards);\n      }\n      const readableCards","        state.cards6 = asArray(asRecord(asRecord(reader).manifest).cards);\n        run.rows.at(-1).detail = `证据输入：${pdfPaths.length} 个 PDF、${fulltextPaths.length} 个 Markdown；生成证据卡 ${state.cards6.length} 张。`;\n        await saveState();\n        emit();\n      }\n      const readableCards"],
+    ["        stopAt(run.rows.at(-1), \"PDF 没有提取出可用正文；已阻止空证据继续生成图谱和写作。\", [\n          \"本轮 PDF 均未产生可核验的正文摘录。请检查 PDF 是否为扫描件、加密文件或损坏文件，再从第 6 步重试。\"\n        ]);","        stopAt(run.rows.at(-1), \"PDF 或 Markdown 没有提取出可核验正文；已停止图谱和写作。\", [\n          `本轮提交 ${pdfPaths.length} 个 PDF、${fulltextPaths.length} 个 Markdown。请确认 PDF 可提取文字，Markdown 含正文且 DOI 或原文网址与本轮候选一致。`\n        ]);"],
+    ["        const diskFulltexts = typeof toolCtx.listWorkspaceFulltexts === \"function\"\n          ? await toolCtx.listWorkspaceFulltexts(targetWs).catch(() => [])\n          : [];\n        const priorValidFulltexts = diskFulltexts.length\n          ? []\n          : (priorOut?.fulltextPaths ?? []).map(str).filter((p) => p && !/文献总结/.test(p));","        const diskFulltexts = toolCtx.findPipelineMarkdown ? await toolCtx.findPipelineMarkdown(targetWs, records) : [];\n        const priorValidFulltexts = [...asArray(priorOut?.fulltextPaths), ...asArray(priorOut?.pdfPaths)].map(str).filter(file => /\\.md$/i.test(file) && !/文献总结/.test(file));"],
+    ["        return download ? { pdfPaths: download.pdfPaths ?? [], markdownPaths: download.fulltextPaths ?? [] } : null;\n      },\n      emptyCause: (input) => input.pdfPaths.length || input.markdownPaths.length ? null : \"upstream-empty:download\",\n      run: async (_c, input) => {\n        const reader = await callSkill","        const paths = asArray(download?.pdfPaths).map(str);\n        const records = okOut(c, \"refs.dedupe\")?.records ?? [];\n        return download ? { pdfPaths: paths.filter(file => /\\.pdf$/i.test(file)), markdownPaths: [...asArray(download.fulltextPaths), ...paths.filter(file => /\\.md$/i.test(file))], records } : null;\n      },\n      emptyCause: (input) => input.pdfPaths.length || input.markdownPaths.length || input.records.length && toolCtx.findPipelineMarkdown ? null : \"upstream-empty:download\",\n      run: async (_c, input) => {\n        const matches = toolCtx.findPipelineMarkdown ? await toolCtx.findPipelineMarkdown(host.workspace || toolCtx.scope().workspaceRoot, input.records) : [];\n        const reader = await callSkill"],
+    ["          markdown_paths: input.markdownPaths\n","          markdown_paths: [...new Set([...input.markdownPaths, ...matches])]\n"],
+    ["      if (!pdfPaths.length && !fulltextPaths.length) {\n        runCtx.quality","      if (!pdfPaths.length && !fulltextPaths.length && !cards.length) {\n        runCtx.quality"],
+  ];
+  for (const [anchor, replacement] of patches) {
+    if (countOf(page, anchor) !== 1) throw new Error("Pipeline Markdown 补丁锚点不唯一: " + anchor.slice(0, 70));
+    page = page.replace(anchor, () => replacement);
+  }
+  return page;
+}
+
 function buildJsBlock({ source, bundle }, glue, plot = {}) {
   let page = bundle.replace(/^﻿/, "").replace(/^"use strict";\s*/, "").trimEnd();
   const hasEmbeddedPlotContract = page.includes("schNativeWeaverPlotTools");
@@ -253,6 +294,7 @@ function buildJsBlock({ source, bundle }, glue, plot = {}) {
   if (!alreadyPatched) {
     page = applyChatRuntimePatches(applyPlotToolPatches(page));
   }
+  page = applyPipelineMarkdownPatches(applyAgentAccessPatches(page));
   const host = glue.replace(/^﻿/, "").trimEnd();
   // Mask CommonJS inside the contract UMD: main.js is itself a CommonJS bundle,
   // so allowing the embedded contract to assign module.exports would replace the
@@ -338,4 +380,4 @@ if (require.main === module) {
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
 
-module.exports = { JS_BEGIN, JS_END, HOOK_BEGIN, HOOK_END, CSS_BEGIN, CSS_END, HOOK_ANCHOR, embed, buildJsBlock, applyPlotToolPatches, applyChatRuntimePatches, withoutRegion, sha256 };
+module.exports = { applyPipelineMarkdownPatches, JS_BEGIN, JS_END, HOOK_BEGIN, HOOK_END, CSS_BEGIN, CSS_END, HOOK_ANCHOR, embed, buildJsBlock, applyPlotToolPatches, applyChatRuntimePatches, withoutRegion, sha256 };
