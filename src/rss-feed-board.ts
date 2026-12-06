@@ -4114,7 +4114,12 @@ var ss = "\u672A\u5206\u7EC4",
         const el = parent.createEl("button", { cls: "rss-btn" + (primary ? " rss-btn-primary" : ""), text: label });
         el.onclick = async () => { el.disabled = true; try { await fn(el); } catch (error) { new Ne.Notice(error.message || String(error), 8000); } finally { el.disabled = false; } }; return el;
       };
-      box.createEl("h3", { text: "批量下载任务 · 待处理 " + this.manualDownloadQueue.length + " 篇" });
+      const header = box.createDiv({ cls: "sch-download-batches-head" });
+      header.createEl("h3", { text: "批量下载任务" });
+      header.createEl("span", {
+        cls: "sch-download-batches-count" + (this.manualDownloadQueue.length ? " is-active" : ""),
+        text: `待处理 ${this.manualDownloadQueue.length} 篇`
+      });
       const form = box.createEl("details", { cls: "sch-doi-form" }); form.open = this.__pipelineBatchFormOpen ?? !state.batches.length;
       form.ontoggle = () => { this.__pipelineBatchFormOpen = form.open; };
       form.createEl("summary", { text: "＋ 新建 DOI 批量下载任务" });
@@ -4154,15 +4159,45 @@ var ss = "\u672A\u5206\u7EC4",
       if (!state.batches.length) box.createEl("p", { text: "当前没有下载任务，可在上方批量粘贴 DOI。" });
       for (const batch of state.batches.slice().reverse()) {
         const items = this.manualDownloadQueue.filter((r) => this.pipelineBatchGroup(r) === batch.id);
-        const details = box.createEl("details", { cls: "sch-download-batch", attr: { "data-batch-id": batch.id } }); details.open = !batch.collapsed;
+        const total = Math.max(0, Number(batch.total) || 0);
+        const doneCount = batch.completed.length;
+        const isDone = total > 0 && doneCount >= total && items.length === 0;
+        const isRunning = this.__pipelineDownloadRunning === batch.id;
+        const isQueued = Boolean(batch.queued);
+        const isPaused = batch.status === "paused";
+        const isInterrupted = ["resolving", "downloading"].includes(batch.status) && !isRunning && !isQueued;
+        const stateCls = isRunning ? "is-running" : isQueued ? "is-queued" : isPaused ? "is-paused" : isInterrupted ? "is-paused" : isDone ? "is-done" : items.length ? "is-pending" : "is-idle";
+        const details = box.createEl("details", { cls: `sch-download-batch ${stateCls}`, attr: { "data-batch-id": batch.id } }); details.open = !batch.collapsed;
         details.ontoggle = () => { batch.collapsed = !details.open; this.save(); };
         const summary = details.createEl("summary");
-        summary.createEl("strong", { text: batch.name });
-        summary.createEl("span", { text: `已下载 ${batch.completed.length}/${batch.total} · 待处理 ${items.length}${batch.dismissed.length ? " · 已移除 " + batch.dismissed.length : ""}` });
-        if (this.__pipelineDownloadRunning === batch.id) summary.createEl("small", { text: "正在处理：" + batch.current });
-        else if (batch.queued) summary.createEl("small", { text: "排队中" });
-        else if (batch.status === "paused") summary.createEl("small", { text: "已暂停，可继续" });
-        else if (["resolving", "downloading"].includes(batch.status)) summary.createEl("small", { text: "上次处理中断，点击继续" });
+        const titleWrap = summary.createDiv({ cls: "sch-batch-summary-main" });
+        titleWrap.createEl("strong", { cls: "sch-batch-title", text: batch.name });
+        const statusText = isRunning
+          ? "正在处理"
+          : isQueued
+            ? "排队中"
+            : isPaused
+              ? "已暂停 · 可继续"
+              : isInterrupted
+                ? "上次中断 · 点击继续"
+                : isDone
+                  ? "已完成"
+                  : items.length
+                    ? `待处理 ${items.length}`
+                    : "无待处理";
+        titleWrap.createEl("span", { cls: `sch-batch-status-pill ${stateCls}`, text: statusText });
+        const statsWrap = summary.createDiv({ cls: "sch-batch-summary-stats" });
+        statsWrap.createEl("span", {
+          cls: "sch-batch-meta-text",
+          text: `已下载 ${doneCount}/${total}${batch.dismissed.length ? " · 已移除 " + batch.dismissed.length : ""}`
+        });
+        if (total > 0) {
+          statsWrap.createEl("progress", {
+            cls: `sch-batch-progress ${stateCls}`,
+            attr: { max: String(total), value: String(Math.min(doneCount, total)) }
+          });
+        }
+        if (isRunning && batch.current) summary.createEl("small", { cls: "sch-batch-running-detail", text: "正在处理：" + batch.current });
         details.createEl("p", { cls: "sch-batch-muted", text: "保存到：" + (batch.downloadFolder || (batch.workspace ? batch.workspace + "/literature/downloaded-pdfs" : "未指定，请先设置文件夹")) });
         const actions = details.createDiv({ cls: "sch-batch-actions" });
         const busy = this.__pipelineDownloadRunning === batch.id;
@@ -4176,18 +4211,7 @@ var ss = "\u672A\u5206\u7EC4",
           const modal = new Ne.Modal(this.app); modal.titleEl.setText("设置此批次的保存文件夹");
           const target = modal.contentEl.createEl("input", { attr: { type: "text", placeholder: "Vault 内的文件夹路径" } }); target.value = batch.downloadFolder || "literature/downloaded-pdfs";
           modal.contentEl.createEl("p", { text: "选择当前 Vault 内已有的文件夹，或手动填写新文件夹路径。" });
-          button(modal.contentEl, "选择文件夹", async () => {
-            const app = this.app;
-            class BatchFolderPicker extends Ne.SuggestModal {
-              getSuggestions(query) {
-                const q = query.trim().toLocaleLowerCase();
-                return app.vault.getAllLoadedFiles().filter((file) => file instanceof Ne.TFolder && file.path !== "/" && !file.path.split("/").some((part) => part.startsWith(".")) && file.path.toLocaleLowerCase().includes(q)).sort((a, b) => a.path.localeCompare(b.path));
-              }
-              renderSuggestion(file, el) { el.setText(file.path); }
-              onChooseSuggestion(file) { target.value = file.path; }
-            }
-            const picker = new BatchFolderPicker(app); picker.setPlaceholder("搜索 Vault 文件夹"); picker.open();
-          });
+          button(modal.contentEl, "选择文件夹", () => this.suggestVaultFolder(target));
           button(modal.contentEl, "保存", async () => {
             if (this.__pipelineDownloadRunning === batch.id || this.__manualCaptureBatchRunning) throw new Error("请先暂停下载，再修改保存文件夹");
             const folder = this.pipelineBatchFolder({ downloadFolder: target.value }); batch.downloadFolder = folder.relative; batch.workspace = folder.root;
@@ -5158,22 +5182,100 @@ var ss = "\u672A\u5206\u7EC4",
       const focus = this.hubTab === "pipeline" || this.__focusPipelineSection;
       this.__focusPipelineSection = false;
       this.hubTab = this.data.hubTab = "search";
-      const wrap = host.createDiv({ cls: "sch-unified-search-pipeline-pane" });
-      const nav = wrap.createDiv({ cls: "rss-hub-tabs" });
-      const sections = {};
-      for (const [key, label] of [["search", "检索"], ["queue", "下载队列"], ["history", "历史记录"]]) {
+
+      const wrap = host.createDiv({ cls: "sch-unified-search-pipeline-pane sch-notion-workbench" });
+      const pendingCount = this.manualDownloadQueue.length;
+      const batchCount = (this.reconcilePipelineBatches().batches || []).length;
+      const searchHistCount = this.literatureSearchHistoryList().length;
+
+      // 顶部轻量锚点导航：同一面板内快速定位三大板块
+      const nav = wrap.createDiv({ cls: "rss-hub-tabs sch-notion-nav" });
+      const blocks = {};
+      for (const [key, label] of [
+        ["search", "📖 检索阅读与 WebClip"],
+        ["pipeline", `⚡ Pipeline 任务 (${batchCount})${pendingCount ? ` · 待处理 ${pendingCount}` : ""}`],
+        ["history", `🕒 检索与任务历史 (${searchHistCount})`]
+      ]) {
         const button = nav.createEl("button", { cls: "rss-btn", text: label, attr: { type: "button" } });
-        button.onclick = () => sections[key]?.scrollIntoView({ block: "start" });
+        button.onclick = () => blocks[key]?.scrollIntoView({ behavior: "smooth", block: "start" });
       }
-      sections.search = wrap.createDiv();
-      this.renderDirectOpenBar(sections.search);
-      this.renderDirectViewer(sections.search);
-      this.renderSearchResults(sections.search);
-      sections.queue = wrap.createDiv();
-      this.renderPipelineTab(sections.queue);
-      sections.history = wrap.createDiv();
-      this.renderSearchHistoryWorkbench(sections.history);
-      if (focus) window.requestAnimationFrame(() => sections.queue.scrollIntoView({ block: "start" }));
+
+      // 板块一：文献检索、阅读与 WebClip 下载区（全宽主工作区）
+      blocks.search = wrap.createDiv({ cls: "sch-notion-block sch-notion-block-search" });
+      const searchHead = blocks.search.createDiv({ cls: "sch-notion-block-head" });
+      searchHead.createEl("span", { cls: "sch-notion-block-title", text: "📖 文献检索、在线阅读与 WebClip 下载" });
+      searchHead.createEl("span", {
+        cls: "sch-notion-block-sub",
+        text: "输入关键词 / DOI 检索，或粘贴文献 URL 打开阅读并一键 WebClip 剪藏"
+      });
+      this.renderDirectOpenBar(blocks.search);
+
+      const hasResults = Boolean(this.searching || this.searchResults || this.searchError);
+      const hasViewer = Boolean(this.directWeb);
+      if (hasResults && hasViewer) {
+        const split = blocks.search.createDiv({ cls: "sch-lit-read-split" });
+        const leftPane = split.createDiv({ cls: "sch-lit-split-results" });
+        const rightPane = split.createDiv({ cls: "sch-lit-split-reader" });
+        this.renderSearchResults(leftPane);
+        this.renderDirectViewer(rightPane);
+      } else {
+        this.renderDirectViewer(blocks.search);
+        this.renderSearchResults(blocks.search);
+      }
+
+      if (!hasResults && !hasViewer) {
+        const recent = this.literatureSearchHistoryList().slice(0, 6);
+        if (recent.length) {
+          const recentBar = blocks.search.createDiv({ cls: "sch-lit-quick-recent is-compact" });
+          recentBar.createEl("span", { cls: "sch-lit-quick-hint", text: "最近检索：" });
+          const chips = recentBar.createDiv({ cls: "sch-lit-recent-chips" });
+          for (const item of recent) {
+            const chip = chips.createEl("button", {
+              cls: "sch-batch-filter-pill",
+              text: `🔍 ${item.query}`,
+              attr: { type: "button" }
+            });
+            chip.onclick = () => {
+              this.searchQuery = item.query;
+              if (Array.isArray(item.results) && item.results.length) {
+                this.searchResults = item.results;
+                this.searchError = null;
+                this.rerender();
+              } else {
+                this.searchLiterature(item.query);
+              }
+            };
+          }
+        }
+      }
+
+      // 板块二 & 三：Notion 式双栏看板（左：Pipeline 运行任务与队列；右：文献检索与任务历史）
+      const board = wrap.createDiv({ cls: "sch-notion-board" });
+      blocks.pipeline = board.createDiv({ cls: "sch-notion-col sch-notion-col-pipeline" });
+      this.renderPipelineTab(blocks.pipeline);
+
+      blocks.history = board.createDiv({ cls: "sch-notion-col sch-notion-col-history" });
+      this.renderSearchHistoryWorkbench(blocks.history, { forceShow: true });
+
+      if (focus) window.requestAnimationFrame(() => blocks.pipeline.scrollIntoView({ block: "start" }));
+    }
+    suggestVaultFolder(input) {
+      const app = this.app;
+      class VaultFolderPicker extends Ne.SuggestModal {
+        getSuggestions(query) {
+          const filter = query.trim().toLocaleLowerCase();
+          return app.vault.getAllLoadedFiles()
+            .filter(file => file instanceof Ne.TFolder && file.path !== "/"
+              && !file.path.split("/").some(part => part.startsWith("."))
+              && file.path.toLocaleLowerCase().includes(filter))
+            .sort((a, b) => a.path.localeCompare(b.path));
+        }
+        renderSuggestion(folder, el) { el.setText(folder.path); }
+        onChooseSuggestion(folder) { input.value = folder.path; }
+      }
+      const picker = new VaultFolderPicker(app);
+      picker.setPlaceholder("搜索 Vault 文件夹");
+      picker.open();
     }
     renderLiteratureSaveTarget(host, cls = "rss-add-input") {
       const select = host.createEl("select", { cls, attr: { "aria-label": "文献保存位置" } });
@@ -5202,7 +5304,10 @@ var ss = "\u672A\u5206\u7EC4",
         const form = modal.contentEl.createEl("form");
         const input = form.createEl("input", { attr: { type: "text", placeholder: "例如 Research/文献", "aria-label": "库内文件夹路径", required: "" } });
         input.value = String(this.data.downloadTarget || "").startsWith("folder:") ? this.data.downloadTarget.slice(7) : "";
-        form.createEl("button", { text: "保存", attr: { type: "submit" } });
+        const actions = form.createDiv({ cls: "sch-batch-actions" });
+        const browse = actions.createEl("button", { text: "选择文件夹", attr: { type: "button" } });
+        browse.onclick = () => this.suggestVaultFolder(input);
+        actions.createEl("button", { text: "保存", attr: { type: "submit" }, cls: "mod-cta" });
         const error = form.createEl("p", { attr: { role: "alert" } });
         form.onsubmit = async event => {
           event.preventDefault();
@@ -5244,6 +5349,7 @@ var ss = "\u672A\u5206\u7EC4",
         cls: "rss-add-input",
         attr: { type: "text", placeholder: "检索文献（关键词或 DOI 回车），或粘贴文献页 URL 后点「打开网页」…" },
       });
+      if (this.searchQuery) s.value = this.searchQuery;
       s.setCssStyles({ flex: "1" });
       this.renderLiteratureSaveTarget(e);
       let i = e.createEl("button", { cls: "rss-btn", text: "打开网页" }),
@@ -5294,19 +5400,17 @@ var ss = "\u672A\u5206\u7EC4",
         return;
       }
       for (let n of this.searchResults || []) {
-        let a = e.createDiv();
-        a.setCssStyles({ borderTop: "1px solid var(--background-modifier-border)", padding: "6px 0" });
-        let l = a.createEl("div", { text: n.title });
-        l.setCssStyles({ fontWeight: "600", marginBottom: "2px" });
+        const isReading = Boolean(this.directWeb && (this.directWeb.link === n.url || (n.doi && this.directWeb.doi === n.doi)));
+        let a = e.createDiv({ cls: "sch-search-result-item" + (isReading ? " is-reading" : "") });
+        let l = a.createEl("div", { cls: "sch-search-result-title", text: n.title });
         let c = [n.authors, n.year, n.journal].filter(Boolean).join(" · ") + ` 〔${n.source}${n.oa ? " · OA" : ""}〕`;
-        a.createEl("div", { text: c, cls: "rss-search-meta" }).setCssStyles({ fontSize: "0.85em", color: "var(--text-muted)", marginBottom: "4px" });
-        let h = a.createDiv();
-        h.setCssStyles({ display: "flex", gap: "6px" });
-        let d = h.createEl("button", { cls: "rss-btn", text: "打开网页" }),
-          p = h.createEl("button", { cls: "rss-btn", text: "抓取全文+总结" });
+        a.createEl("div", { text: c, cls: "rss-search-meta" });
+        let h = a.createDiv({ cls: "sch-search-result-actions" });
+        let d = h.createEl("button", { cls: "rss-btn" + (isReading ? " rss-btn-primary" : ""), text: isReading ? "📖 正在阅读" : "📖 打开阅读" }),
+          p = h.createEl("button", { cls: "rss-btn", text: "✂️ WebClip 全文+总结" });
         (d.onclick = () => this.openDirectPage(n.url || n.doi, { title: n.title, doi: n.doi, targetWorkspace: this.data.downloadTarget || "" })),
         (p.onclick = () => this.clipSearchResult(n, p));
-        const batch = h.createEl("button", { cls: "rss-btn", text: "加入下载队列", attr: { type: "button" } });
+        const batch = h.createEl("button", { cls: "rss-btn", text: "＋ 下载队列", attr: { type: "button" } });
         batch.onclick = async () => {
           try {
             this.showQueuedLiterature(await this.queueLiteraturePapers([n], { name: "检索结果 · " + this.searchQuery, source: "search", auto: false }));
@@ -5380,8 +5484,8 @@ var ss = "\u672A\u5206\u7EC4",
       this.data.literatureSearchHistory = [...pinned, ...unpinned];
       this.save();
     }
-    renderSearchHistoryWorkbench(container) {
-      if (this.directWeb) return;
+    renderSearchHistoryWorkbench(container, opts = {}) {
+      if (this.directWeb && !opts.forceShow) return;
       const wb = container.createDiv({ cls: "sch-search-workbench" });
 
       const historyCard = wb.createDiv({ cls: "sch-search-wb-card sch-search-history-card" });
@@ -5626,8 +5730,7 @@ var ss = "\u672A\u5206\u7EC4",
     renderDirectViewer(t) {
       if (!this.directWeb) return;
       let e = t.createDiv({ cls: "rss-direct-viewer" });
-      e.setCssStyles({ margin: "4px 0 10px" });
-      this.renderInlineWeb(e, this.directWeb);
+      this.renderInlineWeb(e, this.directWeb, { readerMode: true });
     }
     async clipSearchResult(t, e) {
       // 与 rss.clip_url 动作同一条路径：隐藏 webview 加载 + clipAndSummarize
@@ -5659,39 +5762,45 @@ var ss = "\u672A\u5206\u7EC4",
         i && i.dispose();
       }
     }
-    renderInlineWeb(t, e) {
+    renderInlineWeb(t, e, opts = {}) {
       let s = e.link,
-        i = t.createDiv({ cls: "rss-reader-web" }),
-        r = i.createDiv({ cls: "rss-web-bar" });
-      r.createSpan({ cls: "rss-web-url", text: s.replace(/^https?:\/\//, "") });
+        readerMode = Boolean(opts.readerMode),
+        i = t.createDiv({ cls: "rss-reader-web" + (readerMode ? " is-reader-mode" : "") }),
+        r = i.createDiv({ cls: "rss-web-bar" + (readerMode ? " is-reader-bar" : "") });
+      r.createSpan({ cls: "rss-web-url", text: readerMode && e.title && e.title !== s ? `${e.title} · ${s.replace(/^https?:\/\//, "")}` : s.replace(/^https?:\/\//, "") });
       let n = r.createEl("button", {
-        cls: "rss-web-btn",
+        cls: readerMode ? "sch-web-action-btn is-webclip" : "rss-web-btn",
         attr: {
           title:
             "\u6293\u53D6\u7F51\u9875\u6B63\u6587\u4FDD\u5B58\u4E3A\u7B14\u8BB0",
         },
       });
       n.appendChild(ue("submit", { size: 13 }));
+      if (readerMode) n.createSpan({ text: "WebClip 剪藏" });
       let a = r.createEl("button", {
-        cls: "rss-web-btn",
+        cls: readerMode ? "sch-web-action-btn is-primary" : "rss-web-btn",
         attr: { title: "\u6293\u5168\u6587+\u56FE\u7247\u5E76\u751F\u6210\u6587\u732E\u603B\u7ED3" },
       });
       a.appendChild(ue("brain", { size: 14 }));
+      if (readerMode) a.createSpan({ text: "抓全文+总结" });
       let l = r.createEl("button", {
-        cls: "rss-web-btn",
+        cls: readerMode ? "sch-web-action-btn" : "rss-web-btn",
         attr: { title: "\u5237\u65B0" },
       });
       l.appendChild(ue("refresh", { size: 13 }));
+      if (readerMode) l.createSpan({ text: "刷新" });
       let c = r.createEl("button", {
-        cls: "rss-web-btn",
+        cls: readerMode ? "sch-web-action-btn" : "rss-web-btn",
         attr: { title: "\u5728\u6D4F\u89C8\u5668\u6253\u5F00" },
       });
       c.appendChild(ue("arrowRight", { size: 13 }));
+      if (readerMode) c.createSpan({ text: "浏览器" });
       let h = r.createEl("button", {
-        cls: "rss-web-btn",
+        cls: readerMode ? "sch-web-action-btn" : "rss-web-btn",
         attr: { title: "\u6536\u8D77\u7F51\u9875" },
       });
       h.appendChild(ue("close", { size: 14 }));
+      if (readerMode) h.createSpan({ text: "收起" });
       if (e.localGraph) {
         n.setCssStyles({display: "none"}), a.setCssStyles({display: "none"}),
           c.setAttribute("title", "在系统浏览器中打开图谱 HTML");
