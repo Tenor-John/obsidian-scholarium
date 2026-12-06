@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   mac-runtime:
-    if: github.ref_name == '3.0.8'
+    if: github.ref_name == '3.0.8' || github.ref_name == '3.0.9'
     runs-on: macos-15
     timeout-minutes: 12
     steps:
@@ -20,11 +20,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.x"
-      - name: Verify Apple Silicon runtime from the release draft
+      - name: Verify the pinned Apple Silicon runtime
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "${{ github.ref_name }}" --dir mac-runtime --pattern "scholarium-runtime-*-darwin-arm64.*"
+          gh release download 3.0.8 --dir mac-runtime --pattern "scholarium-runtime-*-darwin-arm64.*"
           node tools/verify-macos-runtime.js mac-runtime/scholarium-runtime-manifest-3.0.8-mac.1-darwin-arm64.json
       - name: Attest the tested Apple Silicon runtime
         uses: actions/attest-build-provenance@v3
