@@ -18,13 +18,14 @@ function loadMethod(name) {
 }
 
 describe("RssFeedBoard direct-open & literature search (bundle)", () => {
-  it("render() wires the literature-hub sub-tabs and routes each sub-panel", () => {
-    // 文献中心二级导航始终渲染；检索/直开浏览器只在 search 子面板连线，
-    // 下载队列只在 pipeline 子面板连线，订阅流面板保持纯粹。
+  it("routes search and reading, the download queue and history through the literature workbench", () => {
     assert.match(bundle, /this\.renderHubTabs\(\w+\);/);
     assert.match(bundle, /this\.hubTab === "search"[\s\S]{0,220}this\.renderLiteratureWorkbench\(\w+\)/);
-    assert.match(bundle, /this\.renderDirectOpenBar\(sections\.search\);\s*this\.renderDirectViewer\(sections\.search\);\s*this\.renderSearchResults\(sections\.search\);/);
-    assert.match(bundle, /this\.renderPipelineTab\(sections\.queue\);/);
+    assert.match(bundle, /this\.renderDirectOpenBar\(blocks\.search\);/);
+    assert.match(bundle, /this\.renderSearchResults\(leftPane\);\s*this\.renderDirectViewer\(rightPane\);/);
+    assert.match(bundle, /this\.renderDirectViewer\(blocks\.search\);\s*this\.renderSearchResults\(blocks\.search\);/);
+    assert.match(bundle, /this\.renderPipelineTab\(blocks\.pipeline\);/);
+    assert.match(bundle, /this\.renderSearchHistoryWorkbench\(blocks\.history, \{ forceShow: true \}\);/);
     assert.match(bundle, /this\.hubTab === "zotero"[\s\S]{0,300}this\.renderZoteroTab\(\w+\)/);
   });
   it("constructor initializes the direct/search state", () => {

@@ -14,7 +14,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DEFAULT_EXCLUDES = new Set([
-  ".git", "node_modules", "tests", "development", "docs", "backup", "release-assets", "artifacts",
+  ".git", "node_modules", "tests", "src/__tests__", "development", "docs", "backup", "release-assets", "artifacts",
 ]);
 
 const SOURCE_EXTENSIONS = new Set([".js", ".cjs", ".mjs", ".ts", ".tsx"]);
@@ -38,8 +38,8 @@ function walk(root, relative = "", excludes = DEFAULT_EXCLUDES) {
   const directory = path.join(root, relative);
   const out = [];
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    if (entry.isDirectory() && excludes.has(entry.name)) continue;
     const child = relative ? path.join(relative, entry.name) : entry.name;
+    if (entry.isDirectory() && (excludes.has(entry.name) || excludes.has(slash(child)))) continue;
     if (entry.isDirectory()) out.push(...walk(root, child, excludes));
     else if (entry.isFile() && SOURCE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) out.push(child);
   }

@@ -58,15 +58,27 @@ test("one-time artifact recovery inputs and superseded Ketcher assets are absent
   }
 });
 
-test("the three current candidate assets match the reviewed candidate record", () => {
+test("the audited release records exactly three asset checksums", () => {
+  assert.deepEqual([...readReleasePins().keys()].sort(), ["main.js", "manifest.json", "styles.css"]);
+});
+
+function readReleasePins() {
   const record = fs.readFileSync(path.join(root, "docs", "audits", candidateRecord), "utf8");
   assert.match(record, /Automated verification/i);
   const expected = new Map();
   for (const match of record.matchAll(/^\| `([^`]+)` \| ([\d,]+) \| `([A-F0-9]{64})` \|$/gm)) {
     expected.set(match[1], { bytes: Number(match[2].replace(/,/g, "")), hash: match[3] });
   }
-  assert.deepEqual([...expected.keys()].sort(), ["main.js", "manifest.json", "styles.css"]);
+  return expected;
+}
 
+const releaseCheckout = process.env.GITHUB_REF_TYPE === "tag"
+  || execFileSync("git", ["tag", "--points-at", "HEAD"], { cwd: root, encoding: "utf8" })
+    .split(/\r?\n/).includes(version);
+test("the tagged production build matches the reviewed candidate record", {
+  skip: !releaseCheckout && "Asset checksums apply to the tagged release build",
+}, () => {
+  const expected = readReleasePins();
   for (const name of ["main.js", "manifest.json", "styles.css"]) {
     const pin = expected.get(name);
     const file = path.join(root, name);

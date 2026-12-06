@@ -297,7 +297,7 @@ describe("backfill conservation contract", () => {
   it("uses the same persistent browser partition for direct capture and inline reading", () => {
     const body = block("backfillSourceHtml() {");
     assert.match(body, /loadUrlInVisibleWebview\(\w+\.url, 6e5, \{ mode: "research-browser" \}\)/);
-    const inline = block("renderInlineWeb(t, e) {");
+    const inline = block("renderInlineWeb(t, e, opts = {}) {");
     assert.match(inline, /partition", "persist:scholarium-research-browser/);
   });
 

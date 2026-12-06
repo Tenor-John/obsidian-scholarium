@@ -115,6 +115,7 @@ test("RSS and search add papers to the same custom folder and deduplicate pendin
 test("legacy Pipeline tab opens the unified workbench focused on its queue", () => {
   const view = board();
   view.hubTab = "pipeline";
+  view.literatureSearchHistoryList = () => [];
   const calls = [];
   const element = () => ({ createDiv: element, createEl: element, scrollIntoView: () => calls.push("focus") });
   for (const method of ["renderDirectOpenBar", "renderDirectViewer", "renderSearchResults", "renderPipelineTab", "renderSearchHistoryWorkbench"]) {
